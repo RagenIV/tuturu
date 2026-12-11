@@ -1,12 +1,16 @@
-// RAPTOR (Delling, Pajor, Werneck, 2012): поиск маршрутов по раундам.
-// Раунд k находит лучшие прибытия на станции, использующие ровно k поездов (k − 1 пересадку).
-// Поверх него — поиск в окне отправления: все варианты, не хуже друг друга по
-// (отправление позже, прибытие раньше, меньше пересадок).
+// McRAPTOR (Delling, Pajor, Werneck, 2012): поиск маршрутов по раундам с несколькими критериями.
+// Раунд k находит варианты ровно на k поездах (k − 1 пересадка). На каждой станции хранится не одно
+// лучшее время, а «мешок» вариантов, не хуже друг друга по (прибытие, стоимость).
+// Поверх него — поиск в окне отправления: остаются варианты, не хуже друг друга по
+// (отправление позже, прибытие раньше, меньше пересадок, дешевле).
 
 import type { Footpath, Network, Trip } from "./network";
 
 /** Запас на пересадку по умолчанию, минут. */
 export const DEFAULT_TRANSFER_MINUTES = 5;
+
+/** Стоимость поездки на поезде trip от позиции boardPos до alightPos (в копейках; Infinity — неизвестно). */
+export type CostFn = (trip: Trip, boardPos: number, alightPos: number) => number;
 
 export interface SearchOptions {
   /** Сколько пересадок максимум (поездов будет на одну больше). Не задано — без ограничения. */
@@ -16,6 +20,8 @@ export interface SearchOptions {
    * он плюс время пешком. По умолчанию DEFAULT_TRANSFER_MINUTES.
    */
   minTransferMinutes?: number;
+  /** Сколько стоит участок для этого пассажира. Не задано — всё бесплатно, ищем только по времени. */
+  cost?: CostFn;
 }
 
 export interface TrainLeg {
@@ -27,6 +33,8 @@ export interface TrainLeg {
   alightPos: number;
   departure: number;
   arrival: number;
+  /** Стоимость участка для пассажира, копеек (Infinity — неизвестно). */
+  cost: number;
 }
 
 export interface WalkLeg {
@@ -45,115 +53,170 @@ export interface Journey {
   arrival: number;
   duration: number;
   transfers: number;
+  /** Сумма по поездам, копеек (Infinity — цена хотя бы одного участка неизвестна). */
+  cost: number;
   legs: Leg[];
 }
 
-const INF = 0x3fffffff;
+interface Label {
+  time: number;
+  /** Когда можно садиться в следующий поезд: после поезда — с запасом на пересадку, после пешего перехода — сразу. */
+  ready: number;
+  cost: number;
+  round: number;
+  stop: number;
+  /** Только у станций отправления (раунд 0): позже этого момента первый поезд не годится — выезд вне окна. */
+  latestBoard?: number;
+  /** Вытеснен вариантом того же раунда — дальше от него не едем. */
+  dead?: boolean;
+  prev?: Label;
+  leg?:
+    | { kind: "train"; trip: number; boardPos: number; alightPos: number; cost: number }
+    | { kind: "walk"; path: Footpath; minutes: number };
+}
 
-type Label =
-  | { kind: "origin"; time: number }
-  | { kind: "trip"; time: number; round: number; trip: number; boardStop: number; boardPos: number; alightPos: number }
-  | { kind: "walk"; time: number; round: number; fromStop: number; path: Footpath; minutes: number };
+/**
+ * Варианты на одной станции, не хуже друг друга по (время, стоимость, число поездов). На промежуточных станциях
+ * время — готовность ехать дальше (ready), на целях — прибытие (time).
+ */
+class Bag {
+  labels: Label[] = [];
 
-/** Одна «вспышка» RAPTOR: выезжаем со станций origins не раньше их времени. */
-export function raptor(
-  net: Network,
-  origins: Map<number, number>,
-  options: SearchOptions = {},
-): (Label | undefined)[][] {
-  // Без ограничения раунды идут, пока что-то улучшается: время прибытия только уменьшается, так что это конечно.
+  constructor(private readonly byArrival = false) {}
+
+  private at(label: Label): number {
+    return this.byArrival ? label.time : label.ready;
+  }
+
+  dominates(label: Label): boolean {
+    const at = this.at(label);
+    return this.labels.some((x) => this.at(x) <= at && x.cost <= label.cost && x.round <= label.round);
+  }
+
+  add(label: Label): boolean {
+    if (this.dominates(label)) return false;
+    const at = this.at(label);
+    this.labels = this.labels.filter((x) => {
+      const beaten = at <= this.at(x) && label.cost <= x.cost && label.round <= x.round;
+      if (beaten) x.dead = true;
+      return !beaten;
+    });
+    this.labels.push(label);
+    return true;
+  }
+}
+
+interface RouteLabel {
+  tripIdx: number;
+  boardPos: number;
+  from: Label;
+}
+
+/**
+ * McRAPTOR по диапазону отправлений (как rRAPTOR): моменты выезда перебираем от поздних к ранним и не
+ * сбрасываем найденное. Всё, что найдено для более позднего выезда, годится и для раннего (можно подождать),
+ * поэтому ранний выезд добавляет только то, что приезжает раньше, дешевле или с меньшим числом пересадок.
+ * Возвращает новые варианты на целях для каждого момента выезда.
+ */
+function rangeMcRaptor(
+  net: Network, from: number[], starts: number[], windowEnd: number, targets: Set<number>, options: SearchOptions,
+): Label[] {
+  // Без ограничения раунды идут, пока что-то улучшается: время и стоимость вдоль пути только растут, так что это конечно.
   const maxRounds = options.maxTransfers === undefined ? Infinity : options.maxTransfers + 1;
-  const transferBuffer = options.minTransferMinutes ?? DEFAULT_TRANSFER_MINUTES;
-  const walkMinutes = (path: Footpath) => path.minutes + transferBuffer;
-  const n = net.stations.length;
-  const best = new Int32Array(n).fill(INF);
-  const rounds: (Label | undefined)[][] = [];
+  const buffer = options.minTransferMinutes ?? DEFAULT_TRANSFER_MINUTES;
+  const costOf = options.cost ?? (() => 0);
+  const best: Bag[] = net.stations.map(() => new Bag());
+  const atTargets = new Bag(true); // для отсечения: всё, что хуже уже найденного до цели, не продолжаем
+  const found: Label[] = [];
 
-  const round0: (Label | undefined)[] = new Array(n);
-  let marked = new Set<number>();
-  for (const [stop, time] of origins) {
-    if (time < best[stop]!) {
-      round0[stop] = { kind: "origin", time };
-      best[stop] = time;
-      marked.add(stop);
+  const tryAdd = (label: Label): boolean => {
+    if (atTargets.dominates(label)) return false;
+    if (!best[label.stop]!.add(label)) return false;
+    if (targets.has(label.stop) && label.round > 0) {
+      atTargets.add({ ...label });
+      found.push(label);
     }
-  }
-  // Пешком от станции отправления до соседней тоже можно.
-  for (const stop of [...marked]) {
-    for (const path of net.footpaths[stop]!) {
-      const minutes = walkMinutes(path);
-      const time = round0[stop]!.time + minutes;
-      if (time < best[path.to]!) {
-        round0[path.to] = { kind: "walk", time, round: 0, fromStop: stop, path, minutes };
-        best[path.to] = time;
-        marked.add(path.to);
-      }
+    return true;
+  };
+  const walkFrom = (label: Label, fresh: Label[]): void => {
+    for (const path of net.footpaths[label.stop]!) {
+      const minutes = path.minutes + buffer;
+      const walk: Label = {
+        time: label.time + minutes, ready: label.time + minutes, cost: label.cost, round: label.round, stop: path.to,
+        prev: label, leg: { kind: "walk", path, minutes },
+        latestBoard: label.latestBoard === undefined ? undefined : label.latestBoard + minutes,
+      };
+      if (tryAdd(walk)) fresh.push(walk);
     }
+  };
+
+  for (const start of [...starts].sort((a, b) => b - a)) {
+    let fresh: Label[] = [];
+    for (const stop of from) {
+      // Иначе вариант «подождать на вокзале до поезда после окна» вытеснил бы варианты внутри окна.
+      const label: Label = { time: start, ready: start, cost: 0, round: 0, stop, latestBoard: windowEnd };
+      if (tryAdd(label)) fresh.push(label);
+    }
+    // Пешком от станции отправления до соседней тоже можно (две прогулки подряд не склеиваем).
+    for (const label of [...fresh]) walkFrom(label, fresh);
+    runRounds(fresh);
   }
-  rounds.push(round0);
+  return found;
 
-  for (let k = 1; k <= maxRounds && marked.size > 0; k++) {
-    const previous = rounds[k - 1]!;
-    const current = previous.slice(); // лучшее «не более чем k поездами» начинается с k − 1
-    const improved = new Set<number>();
-
+  function runRounds(fresh: Label[]): void {
+  for (let k = 1; k <= maxRounds && fresh.length > 0; k++) {
+    const boardable = new Map<number, Label[]>();
+    for (const label of fresh) {
+      if (label.dead) continue;
+      const list = boardable.get(label.stop) ?? [];
+      list.push(label);
+      boardable.set(label.stop, list);
+    }
     // Для каждого шаблона — самая ранняя позиция, где его стоит начать просматривать.
     const queue = new Map<number, number>();
-    for (const stop of marked) {
+    for (const stop of boardable.keys()) {
       for (const { pattern, pos } of net.patternsAtStop[stop]!) {
         const known = queue.get(pattern);
         if (known === undefined || pos < known) queue.set(pattern, pos);
       }
     }
 
+    const byTrain: Label[] = [];
     for (const [patternId, startPos] of queue) {
       const pattern = net.patterns[patternId]!;
-      let tripIdx = -1; // индекс в pattern.trips
-      let boardPos = -1;
+      let route: RouteLabel[] = [];
       for (let pos = startPos; pos < pattern.stops.length; pos++) {
         const stop = pattern.stops[pos]!;
-        if (tripIdx >= 0) {
-          const trip = net.trips[pattern.trips[tripIdx]!]!;
-          const arrival = trip.arr[pos]!;
-          if (arrival < best[stop]!) {
-            current[stop] = {
-              kind: "trip", time: arrival, round: k, trip: trip.id,
-              boardStop: pattern.stops[boardPos]!, boardPos, alightPos: pos,
-            };
-            best[stop] = arrival;
-            improved.add(stop);
-          }
+        // Выйти здесь из каждого поезда, в который уже сели.
+        for (const r of route) {
+          const trip = net.trips[pattern.trips[r.tripIdx]!]!;
+          const legCost = costOf(trip, r.boardPos, pos);
+          const label: Label = {
+            time: trip.arr[pos]!, ready: trip.arr[pos]! + buffer, cost: r.from.cost + legCost, round: k, stop,
+            prev: r.from,
+            leg: { kind: "train", trip: trip.id, boardPos: r.boardPos, alightPos: pos, cost: legCost },
+          };
+          if (tryAdd(label)) byTrain.push(label);
         }
-        // Можно ли здесь сесть на поезд раньше текущего?
-        const reached = previous[stop];
-        if (!reached) continue;
-        const ready = reached.time + (reached.kind === "trip" ? transferBuffer : 0);
-        const candidate = earliestTrip(net, pattern.trips, pos, ready);
-        if (candidate >= 0 && (tripIdx < 0 || candidate < tripIdx)) {
-          tripIdx = candidate;
-          boardPos = pos;
-        }
-      }
-    }
-
-    // Пешие переходы — только после поезда (две прогулки подряд не склеиваем).
-    for (const stop of [...improved]) {
-      const label = current[stop]!;
-      for (const path of net.footpaths[stop]!) {
-        const minutes = walkMinutes(path);
-        const time = label.time + minutes;
-        if (time < best[path.to]!) {
-          current[path.to] = { kind: "walk", time, round: k, fromStop: stop, path, minutes };
-          best[path.to] = time;
-          improved.add(path.to);
+        // Сесть здесь на ближайший поезд после каждого варианта прошлого раунда.
+        for (const from of boardable.get(stop) ?? []) {
+          if (from.dead) continue;
+          const tripIdx = earliestTrip(net, pattern.trips, pos, from.ready);
+          if (tripIdx < 0) continue;
+          if (from.latestBoard !== undefined && net.trips[pattern.trips[tripIdx]!]!.dep[pos]! > from.latestBoard) continue;
+          // С одной и той же станции имеет смысл только более ранний поезд при не большей цене.
+          if (route.some((r) => r.boardPos === pos && r.tripIdx <= tripIdx && r.from.cost <= from.cost)) continue;
+          route = route.filter((r) => !(r.boardPos === pos && tripIdx <= r.tripIdx && from.cost <= r.from.cost));
+          route.push({ tripIdx, boardPos: pos, from });
         }
       }
     }
 
-    rounds.push(current);
-    marked = improved;
+    fresh = [...byTrain];
+    // Пешие переходы — только после поезда.
+    for (const label of byTrain) if (!label.dead) walkFrom(label, fresh);
   }
-  return rounds;
+  }
 }
 
 /** Индекс первого поезда шаблона, отправляющегося с позиции pos не раньше ready (поезда упорядочены). */
@@ -168,36 +231,23 @@ function earliestTrip(net: Network, trips: number[], pos: number, ready: number)
   return lo < trips.length ? lo : -1;
 }
 
-/** Собрать маршрут до станции target из меток раунда k. */
-function reconstruct(
-  net: Network,
-  rounds: (Label | undefined)[][],
-  target: number,
-  k: number,
-): Journey | undefined {
+function reconstruct(net: Network, target: Label): Journey | undefined {
   const legs: Leg[] = [];
-  let stop = target;
-  let label = rounds[k]![stop];
-  if (!label) return undefined;
-  while (label.kind !== "origin") {
-    if (label.kind === "trip") {
-      const trip = net.trips[label.trip]!;
+  for (let label: Label | undefined = target; label?.leg; label = label.prev) {
+    const prev = label.prev!;
+    if (label.leg.kind === "train") {
+      const trip = net.trips[label.leg.trip]!;
       legs.push({
-        kind: "train", trip, from: label.boardStop, to: stop,
-        boardPos: label.boardPos, alightPos: label.alightPos,
-        departure: trip.dep[label.boardPos]!, arrival: label.time,
+        kind: "train", trip, from: prev.stop, to: label.stop,
+        boardPos: label.leg.boardPos, alightPos: label.leg.alightPos,
+        departure: trip.dep[label.leg.boardPos]!, arrival: label.time, cost: label.leg.cost,
       });
-      stop = label.boardStop;
-      label = rounds[label.round - 1]![stop];
     } else {
       legs.push({
-        kind: "walk", from: label.fromStop, to: stop,
-        departure: label.time - label.minutes, arrival: label.time, meters: label.path.meters,
+        kind: "walk", from: prev.stop, to: label.stop,
+        departure: label.time - label.leg.minutes, arrival: label.time, meters: label.leg.path.meters,
       });
-      stop = label.fromStop;
-      label = rounds[label.round]![stop];
     }
-    if (!label) return undefined; // не должно случаться: значит, метки рассогласованы
   }
   legs.reverse();
   const trains = legs.filter((l) => l.kind === "train").length;
@@ -211,13 +261,13 @@ function reconstruct(
   }
   const departure = legs[0]!.departure;
   const arrival = legs[legs.length - 1]!.arrival;
-  return { departure, arrival, duration: arrival - departure, transfers: trains - 1, legs };
+  return { departure, arrival, duration: arrival - departure, transfers: trains - 1, cost: target.cost, legs };
 }
 
 /**
  * Все разумные варианты из from в to с отправлением в окне [earliest, earliest + windowMinutes].
- * Вариант остаётся, если никакой другой не выезжает позже, не приезжает раньше и не имеет меньше пересадок
- * одновременно (то есть не хуже по всем трём).
+ * Вариант остаётся, если никакой другой не выезжает позже, не приезжает раньше, не имеет больше пересадок
+ * и не дороже одновременно (то есть не хуже по всем четырём).
  */
 export function searchWindow(
   net: Network,
@@ -250,22 +300,9 @@ export function searchWindow(
   }
 
   const found: Journey[] = [];
-  for (const start of [...starts].sort((a, b) => a - b)) {
-    const origins = new Map(from.map((s) => [s, start] as [number, number]));
-    const rounds = raptor(net, origins, options);
-    for (let k = 1; k < rounds.length; k++) {
-      // Лучшая цель этого раунда, если раунд её улучшил.
-      let bestTarget = -1;
-      for (const t of targets) {
-        const label = rounds[k]![t];
-        if (label && label !== rounds[k - 1]![t] && (bestTarget < 0 || label.time < rounds[k]![bestTarget]!.time)) {
-          bestTarget = t;
-        }
-      }
-      if (bestTarget < 0) continue;
-      const journey = reconstruct(net, rounds, bestTarget, k);
-      if (journey && journey.departure <= earliest + windowMinutes) found.push(journey);
-    }
+  for (const label of rangeMcRaptor(net, from, [...starts], earliest + windowMinutes, targets, options)) {
+    const journey = reconstruct(net, label);
+    if (journey && journey.departure <= earliest + windowMinutes) found.push(journey);
   }
   return paretoFilter(dedupe(found));
 }
@@ -281,13 +318,42 @@ function dedupe(journeys: Journey[]): Journey[] {
 }
 
 function dominates(a: Journey, b: Journey): boolean {
-  const noWorse = a.departure >= b.departure && a.arrival <= b.arrival && a.transfers <= b.transfers;
-  const better = a.departure > b.departure || a.arrival < b.arrival || a.transfers < b.transfers;
+  const noWorse = a.departure >= b.departure && a.arrival <= b.arrival && a.transfers <= b.transfers && a.cost <= b.cost;
+  const better = a.departure > b.departure || a.arrival < b.arrival || a.transfers < b.transfers || a.cost < b.cost;
   return noWorse && better;
 }
 
 export function paretoFilter(journeys: Journey[]): Journey[] {
   return journeys
     .filter((j) => !journeys.some((other) => other !== j && dominates(other, j)))
-    .sort((a, b) => a.departure - b.departure || a.arrival - b.arrival);
+    .sort((a, b) => a.departure - b.departure || a.arrival - b.arrival || a.cost - b.cost);
+}
+
+export interface BestPicks {
+  fastest: Journey;
+  cheapest: Journey;
+  optimal: Journey;
+}
+
+/** Насколько дороже самого дешёвого вариант ещё считается «таким же дешёвым»: 20 ₽ или 3 %. */
+const CHEAP_TOLERANCE_KOP = 2000;
+const CHEAP_TOLERANCE_SHARE = 0.03;
+
+/**
+ * Самый быстрый, самый дешёвый и оптимальный (цена + курс ₽/ч × время в пути) из найденных.
+ * Самый дешёвый — самый быстрый среди почти самых дешёвых: экономия в несколько рублей ценой
+ * лишних часов в пути (такое бывает на стыках тарифных зон) — плохая рекомендация.
+ */
+export function pickBest(journeys: Journey[], rublesPerHour: number): BestPicks | undefined {
+  if (!journeys.length) return undefined;
+  const by = (list: Journey[], score: (j: Journey) => number, tie: (j: Journey) => number) =>
+    list.reduce((a, b) => (score(b) < score(a) || (score(b) === score(a) && tie(b) < tie(a)) ? b : a));
+  const minCost = Math.min(...journeys.map((j) => j.cost));
+  const limit = minCost + Math.max(CHEAP_TOLERANCE_KOP, minCost * CHEAP_TOLERANCE_SHARE);
+  const nearlyCheapest = Number.isFinite(minCost) ? journeys.filter((j) => j.cost <= limit) : journeys;
+  return {
+    fastest: by(journeys, (j) => j.duration, (j) => j.cost),
+    cheapest: by(nearlyCheapest, (j) => j.duration, (j) => j.cost),
+    optimal: by(journeys, (j) => j.cost / 100 + (rublesPerHour * j.duration) / 60, (j) => j.duration),
+  };
 }

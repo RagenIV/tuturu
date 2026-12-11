@@ -2,7 +2,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { Network, type RawNetwork } from "../src/engine/network";
-import { searchWindow } from "../src/engine/raptor";
+import { paretoFilter, searchWindow, type Journey } from "../src/engine/raptor";
+import { costFunction } from "../src/pricing";
 
 const file = new URL("../public/data/network.json", import.meta.url);
 const available = existsSync(file);
@@ -43,5 +44,28 @@ describe.skipIf(!available)("пилот: случайные запросы", () 
       }
     }
     expect(checked).toBeGreaterThan(50);
+  });
+
+  it("поиск по диапазону находит то же, что поиск от каждой минуты отдельно", () => {
+    // Полные цены без скидок — так в поиске участвует и стоимость.
+    const cost = costFunction(net, { discounts: { electric: 0, electric_seat: 0, swallow: 0, swallow_seat: 0 } });
+    const sig = (j: Journey) => `${j.departure}>${j.arrival}:${j.cost}:` +
+      j.legs.map((l) => (l.kind === "train" ? `${l.trip.id}@${l.boardPos}-${l.alightPos}` : "w")).join("+");
+    let seed = 7;
+    const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const busy = net.stations.filter((s) => net.patternsAtStop[s.id]!.length > 0);
+    let compared = 0;
+    for (let q = 0; q < 12; q++) {
+      const from = busy[Math.floor(random() * busy.length)]!;
+      const to = busy[Math.floor(random() * busy.length)]!;
+      if (from.id === to.id) continue;
+      const start = 5 * 60 + Math.floor(random() * 10 * 60), window = 120;
+      const range = searchWindow(net, [from.id], [to.id], start, window, { cost });
+      const single: Journey[] = [];
+      for (let s = start; s <= start + window; s++) single.push(...searchWindow(net, [from.id], [to.id], s, 0, { cost }));
+      expect(range.map(sig).sort()).toEqual(paretoFilter(single).map(sig).sort());
+      compared += range.length;
+    }
+    expect(compared).toBeGreaterThan(5);
   });
 });

@@ -1,11 +1,15 @@
 """Выгрузка сети в компактный JSON для поиска маршрутов в браузере.
 
-Формат (version 1):
+Формат (version 2):
   meta:      дата, базовый момент времени, подписи источников
   stations:  [[код, название, широта, долгота, приблизительно?], ...] — индекс в списке = id станции
-  trips:     [[номер, категория, перевозчик, [[id станции, прибытие, отправление], ...]], ...]
-             времена — минуты от базового момента (полночь даты по Москве), могут быть < 0 и > 1440
+  trips:     [[номер, категория, перевозчик, [[id станции, прибытие, отправление], ...],
+               ценовой класс | null, код начальной станции, код конечной станции], ...]
+             времена — минуты от базового момента (полночь даты по Москве), могут быть < 0 и > 1440;
+             начальная и конечная — настоящие концы маршрута (нужны для расчёта цены, см. fares.py)
   footpaths: [[id станции, id станции, минуты пешком без запаса, метры], ...] — в обе стороны одной записью
+  fares:     {min: {класс: копейки}, pairs: [[класс, код станции, код станции, копейки], ...]} —
+             цены tutu по неупорядоченным парам; цену участка движок считает по формуле из fares.py
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .fares import load_fares, trip_class
 from .geo import distance_km
 
 # Ценовые категории tutu. Раскладка типов предварительная — уточним по полному обходу (PLAN.md, 3.1).
@@ -63,12 +68,15 @@ def export_network(db: sqlite3.Connection, service_date: str, out: Path) -> dict
     ).fetchall()
     station_id = {code: i for i, (code, *_rest) in enumerate(stations)}
 
+    fare_table = load_fares(db, service_date)
+    ends: dict[str, list[str]] = defaultdict(list)  # все остановки поезда, в том числе без координат
     stops_by_trip: dict[str, list] = defaultdict(list)
     for train, code, arr, dep in db.execute(
         "SELECT train_hash, station_code, arrival, departure FROM stop_times"
         " WHERE service_date = ? AND departure IS NOT NULL ORDER BY train_hash, seq",
         (service_date,),
     ):
+        ends[train].append(code)
         if code in station_id:
             stops_by_trip[train].append([station_id[code], minutes(arr), minutes(dep)])
 
@@ -83,7 +91,8 @@ def export_network(db: sqlite3.Connection, service_date: str, out: Path) -> dict
             skipped += 1
             continue
         carrier = "/".join(json.loads(carriers or "[]")) or INFERRED_CARRIER_BY_TYPE.get(type_code, "")
-        trips.append([number, CATEGORY_BY_TYPE.get(type_code, "electric"), carrier, stops])
+        trips.append([number, CATEGORY_BY_TYPE.get(type_code, "electric"), carrier, stops,
+                      trip_class(fare_table, number, type_code), ends[train][0], ends[train][-1]])
 
     footpaths = []
     for i, (_, _, lat1, lon1, method1) in enumerate(stations):
@@ -97,14 +106,18 @@ def export_network(db: sqlite3.Connection, service_date: str, out: Path) -> dict
             if km <= WALK_MAX_KM:
                 footpaths.append([i, j, walk_minutes(km), round(km * 1000)])
 
+    fares = {
+        "min": fare_table.min_price,
+        "pairs": [[cls, a, b, price] for (cls, a, b), price in sorted(fare_table.prices.items())],
+    }
     network = {
-        "version": 1,
+        "version": 2,
         "meta": {
             "serviceDate": service_date,
             "base": base.isoformat(),
             "categories": CATEGORY_NAMES,
             "attribution": [
-                "Расписания: tutu.ru",
+                "Расписания и цены: tutu.ru",
                 "Координаты станций: © участники OpenStreetMap (ODbL)",
             ],
         },
@@ -114,8 +127,10 @@ def export_network(db: sqlite3.Connection, service_date: str, out: Path) -> dict
         ],
         "trips": trips,
         "footpaths": footpaths,
+        "fares": fares,
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(network, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     return {"stations": len(stations), "trips": len(trips), "footpaths": len(footpaths),
+            "fare_pairs": len(fares["pairs"]), "trips_without_price_class": sum(1 for t in trips if t[4] is None),
             "skipped_trips": skipped, "bytes": out.stat().st_size}

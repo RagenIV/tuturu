@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { clock, duration, parseClock } from "../src/engine/format";
 import { Network, type RawNetwork } from "../src/engine/network";
-import { searchWindow } from "../src/engine/raptor";
+import { pickBest, searchWindow, type CostFn } from "../src/engine/raptor";
 
 // Станции: 0 A, 1 B, 2 C, 3 D, 4 E (E в 500 м от C)
 function network(trips: RawNetwork["trips"], footpaths: RawNetwork["footpaths"] = []): Network {
@@ -131,6 +131,95 @@ describe("RAPTOR", () => {
     const [j] = searchWindow(net, [A], [B], t(23), 120);
     expect(clock(j!.arrival)).toBe("00:20 (+1 д)");
     expect(duration(j!.duration)).toBe("40 мин");
+  });
+});
+
+describe("McRAPTOR с ценой", () => {
+  // Цена: электричка 100 ₽ за перегон, Ласточка 300 ₽ за перегон (в копейках).
+  const fare: CostFn = (trip, board, alight) => (alight - board) * (trip.category === "swallow" ? 30000 : 10000);
+
+  it("оставляет и быструю дорогую Ласточку, и медленную дешёвую электричку", () => {
+    const net = network([
+      ["slow", "electric", "", [[A, null, t(8)], [B, t(8, 40), t(8, 41)], [C, t(9, 20), null]]],
+      ["fast", "swallow", "", [[A, null, t(8, 10)], [B, t(8, 30), t(8, 31)], [C, t(8, 50), null]]],
+    ]);
+    // Без цены медленная электричка хуже по времени и прячется.
+    expect(searchWindow(net, [A], [C], t(7), 120)).toHaveLength(1);
+    const found = searchWindow(net, [A], [C], t(7), 120, { cost: fare });
+    // Третий вариант — Ласточка до B и электричка дальше: выезд позже медленной, дешевле быстрой.
+    expect(found.map((j) => [j.departure, j.cost, j.arrival])).toEqual([
+      [t(8), 20000, t(9, 20)],
+      [t(8, 10), 60000, t(8, 50)],
+      [t(8, 10), 40000, t(9, 20)],
+    ]);
+    const best = pickBest(found, 300)!;
+    expect(best.fastest.cost).toBe(60000);
+    expect(best.cheapest.cost).toBe(20000);
+    // 40 минут экономии стоят 400 ₽ (600 ₽/ч): при 300 ₽/ч выгоднее электричка, при 1000 ₽/ч — Ласточка.
+    expect(best.optimal.cost).toBe(20000);
+    expect(pickBest(found, 1000)!.optimal.cost).toBe(60000);
+  });
+
+  it("находит дешёвый вариант с пересадкой рядом с дорогим прямым", () => {
+    const net = network([
+      ["direct", "swallow", "", [[A, null, t(8)], [B, t(8, 20), t(8, 21)], [D, t(8, 45), null]]],
+      ["e1", "electric", "", [[A, null, t(8, 5)], [B, t(8, 40), null]]],
+      ["e2", "electric", "", [[B, null, t(8, 50)], [D, t(9, 30), null]]],
+    ]);
+    const found = searchWindow(net, [A], [D], t(7), 120, { cost: fare });
+    expect(found.map((j) => [j.transfers, j.cost])).toEqual([[0, 60000], [1, 20000]]);
+    expect(found[1]!.legs.map((l) => (l.kind === "train" ? l.cost : -1))).toEqual([10000, 10000]);
+  });
+
+  it("не путает цену участка: платим от места посадки до места выхода", () => {
+    const net = network([
+      ["s", "swallow", "", [[A, null, t(8)], [B, t(8, 10), t(8, 11)], [C, t(8, 20), t(8, 21)], [D, t(8, 30), null]]],
+    ]);
+    const [j] = searchWindow(net, [B], [D], t(7), 120, { cost: fare });
+    expect(j!.cost).toBe(60000);
+  });
+
+  it("самый дешёвый — самый быстрый среди почти самых дешёвых", () => {
+    const j = (duration: number, cost: number) => ({ departure: 0, arrival: duration, duration, transfers: 0, cost, legs: [] });
+    const slowCheap = j(500, 66000), direct = j(180, 66800), swallow = j(100, 90000);
+    expect(pickBest([slowCheap, direct, swallow], 300)!.cheapest).toBe(direct); // 8 ₽ не стоят 5 часов
+    const reallyCheaper = j(500, 40000);
+    expect(pickBest([reallyCheaper, direct, swallow], 300)!.cheapest).toBe(reallyCheaper);
+  });
+
+  it("неизвестная цена не мешает найти вариант", () => {
+    const net = network([["x", "electric", "", [[A, null, t(8)], [B, t(9), null]]]]);
+    const [j] = searchWindow(net, [A], [B], t(7), 120, { cost: () => Infinity });
+    expect(j!.cost).toBe(Infinity);
+  });
+});
+
+describe("Цена участка по ценам от концов маршрута", () => {
+  // Станции: A (Москва) … D (конец). Зонный тариф 61 + 39 за зону; B и C в одной зоне.
+  const net = new Network({
+    version: 2,
+    meta: { serviceDate: "2026-12-15", base: "2026-12-15T00:00:00+03:00", categories: {} as never, attribution: [] },
+    stations: ["A", "B", "C", "D", "E"].map((n, i) => [n, n, 57 + i / 100, 34, 0]),
+    trips: [["1", "electric", "", [[A, null, t(8)], [B, t(8, 10), t(8, 11)], [C, t(8, 20), t(8, 21)], [D, t(8, 40), null]], "simple", "A", "D"]],
+    footpaths: [],
+    fares: {
+      min: { simple: 6100 },
+      // зоны: A 0, B 3, C 3, D 4 → A–B 139, A–C 139, A–D 178; B–D и C–D — одна зона, 61
+      pairs: [["simple", "A", "B", 13900], ["simple", "A", "C", 13900], ["simple", "A", "D", 17800],
+        ["simple", "B", "D", 6100], ["simple", "C", "D", 6100]],
+    },
+  });
+  const trip = net.trips[0]!;
+
+  it("берёт цену tutu, если она есть для пары", () => {
+    expect(net.fare(trip, 0, 3)).toEqual({ kop: 17800, exact: true });
+  });
+  it("считает участок между промежуточными станциями", () => {
+    // B → C — одна зона (61 ₽), а не «надбавка» 22 ₽, которую дала бы формула напрямую
+    expect(net.fare(trip, 1, 2)).toEqual({ kop: 6100, exact: false });
+  });
+  it("без ценового класса цена неизвестна", () => {
+    expect(net.fare({ ...trip, priceClass: undefined }, 0, 3)).toBeUndefined();
   });
 });
 

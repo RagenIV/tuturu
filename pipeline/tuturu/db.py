@@ -60,6 +60,29 @@ CREATE TABLE IF NOT EXISTS stop_times (
     PRIMARY KEY (train_hash, service_date, seq)
 );
 CREATE INDEX IF NOT EXISTS stop_times_station ON stop_times (station_code, departure);
+
+-- Какие пары станций уже спрашивали в поиске tutu (в том числе без поездов).
+CREATE TABLE IF NOT EXISTS fare_queries (
+    from_code     TEXT NOT NULL,
+    to_code       TEXT NOT NULL,
+    service_date  TEXT NOT NULL,
+    offers        INTEGER NOT NULL,       -- сколько прямых поездов нашлось
+    PRIMARY KEY (from_code, to_code, service_date)
+);
+
+-- Цена разового билета по паре станций для конкретного поезда (как её показывает tutu).
+CREATE TABLE IF NOT EXISTS fares (
+    from_code     TEXT NOT NULL,
+    to_code       TEXT NOT NULL,
+    service_date  TEXT NOT NULL,
+    number        TEXT NOT NULL,          -- номер поезда
+    vehicle       TEXT NOT NULL,          -- код вида поезда у tutu: simple, swallowBlue, …
+    vehicle_name  TEXT,
+    departure     TEXT,
+    price_kop     INTEGER,                -- NULL — tutu цену не показал
+    price_type    TEXT,
+    PRIMARY KEY (from_code, to_code, service_date, number, departure)
+);
 """
 
 

@@ -12,6 +12,8 @@ from . import db as storage
 from .crawl import STATION_API, Crawler, crawl_corridor
 from .fetch import BlockedError, Fetcher
 from .parse import parse_station_api
+from .fares import load_fares, load_trips, trip_class
+from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs
 
 RETRY_PAUSE = 30 * 60  # секунд ожидания, если tutu показал капчу
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -68,6 +70,89 @@ def cmd_pilot(args: argparse.Namespace) -> None:
         f"{len(crawler.stations_done)}, поездов {len(crawler.pages)}, ошибок {len(crawler.errors)}; "
         f"запросов в сеть {fetcher.stats['network']}, из кэша {fetcher.stats['cache']}"
     )
+
+
+def cmd_prices(args: argparse.Namespace) -> None:
+    """Собрать цены: от опорных станций до всех станций их поездов и/или заданные пары."""
+    fetcher = _fetcher(args)
+    connection = storage.connect(args.db)
+    day = args.date.isoformat()
+    pairs = reference_pairs(connection, day, args.refs) if args.refs else []
+    if args.ends:
+        # От концов каждого поезда до его остановок — по ним модель считает цену любого участка (fares.py).
+        trips = load_trips(connection, day)
+        table = load_fares(connection, day)
+        wanted = end_pairs(trips) + all_stop_pairs(trips, lambda n, tc: trip_class(table, n, tc))
+        known = {frozenset(p) for p in pairs}
+        for p in wanted:
+            if frozenset(p) not in known:
+                known.add(frozenset(p))
+                pairs.append(p)
+    pairs += [tuple(p.split(":")) for p in args.pairs]
+    print(f"Цены на {day}: пар {len(pairs)}")
+    deadline = time.monotonic() + args.wait_hours * 3600
+    done = 0
+    while done < len(pairs):
+        a, b = pairs[done]
+        try:
+            found = fetch_fares(fetcher, connection, day, a, b)
+        except BlockedError as error:
+            if time.monotonic() + RETRY_PAUSE > deadline:
+                print(f"Остановлено: {error}. Готово {done} из {len(pairs)} — повторите запуск позже.")
+                sys.exit(2)
+            print(f"{datetime.now():%H:%M} {error}. Пауза {RETRY_PAUSE // 60} мин, потом продолжу.", flush=True)
+            time.sleep(RETRY_PAUSE)
+            continue
+        done += 1
+        if found == 0 or done % 20 == 0:
+            print(f"  {done}/{len(pairs)} {a}→{b}: поездов {found}; запросов в сеть {fetcher.stats['network']}", flush=True)
+    print(f"Готово: пар {len(pairs)}, запросов в сеть {fetcher.stats['network']}, из кэша {fetcher.stats['cache']}")
+
+
+def cmd_fare_check(args: argparse.Namespace) -> None:
+    """Проверить модель цен на случайных участках, которые не начинаются и не кончаются на конечных."""
+    import random
+
+    fetcher = _fetcher(args)
+    connection = storage.connect(args.db)
+    day = args.date.isoformat()
+    table = load_fares(connection, day)
+    rng = random.Random(args.seed)
+    legs = []
+    for number, type_code, stops in load_trips(connection, day):
+        cls = trip_class(table, number, type_code)
+        if cls is None or len(stops) < 4:
+            continue
+        i = rng.randrange(1, len(stops) - 2)
+        j = rng.randrange(i + 1, len(stops) - 1)
+        if table.estimate(cls, stops, i, j, use_exact=False) is not None:
+            legs.append((number, cls, stops, i, j))
+    rng.shuffle(legs)
+    legs = legs[: args.sample]
+    print(f"Проверка на {len(legs)} участках")
+    for _, _, stops, i, j in legs:
+        try:
+            fetch_fares(fetcher, connection, day, stops[i], stops[j])
+        except BlockedError as error:
+            print(f"Остановлено: {error}")
+            break
+    table = load_fares(connection, day)
+    names = dict(connection.execute("SELECT code, name FROM stations"))
+    errors = []
+    for number, cls, stops, i, j in legs:
+        measured = table.get(cls, stops[i], stops[j])
+        if measured is None:
+            continue
+        estimate, _ = table.estimate(cls, stops, i, j, use_exact=False)
+        errors.append(estimate - measured)
+        mark = "  " if estimate == measured else "!!"
+        print(f"{mark} {number:>10} {cls:<12} {names.get(stops[i], stops[i])[:22]:22} → "
+              f"{names.get(stops[j], stops[j])[:22]:22} tutu {measured / 100:>7.0f} ₽, модель {estimate / 100:>7.0f} ₽")
+    if errors:
+        exact = sum(e == 0 for e in errors)
+        within = sum(abs(e) <= 2000 for e in errors)
+        print(f"Точно: {exact} из {len(errors)}; ошибка не больше 20 ₽: {within}; "
+              f"средняя ошибка {sum(abs(e) for e in errors) / len(errors) / 100:.1f} ₽")
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
@@ -201,6 +286,24 @@ def main(argv: list[str] | None = None) -> None:
     export.add_argument("--out", type=Path,
                         default=DATA_DIR.parent / "web" / "public" / "data" / "network.json")
     export.set_defaults(func=cmd_export)
+
+    prices = commands.add_parser("prices", help="цены из поиска tutu")
+    prices.add_argument("--date", type=date.fromisoformat, required=True)
+    prices.add_argument("--refs", nargs="*", default=[],
+                        help="опорные станции: цены от них до всех станций их поездов")
+    prices.add_argument("--ends", action="store_true",
+                        help="цены, нужные модели: от концов каждого поезда до его остановок, "
+                             "а для Ласточек и т. п. — между всеми остановками")
+    prices.add_argument("--pairs", nargs="*", default=[], help="отдельные пары КОД:КОД")
+    prices.add_argument("--wait-hours", type=float, default=0,
+                        help="сколько часов ждать снятия капчи, проверяя раз в 30 минут")
+    prices.set_defaults(func=cmd_prices)
+
+    check = commands.add_parser("fare-check", help="проверить модель цен на случайных участках")
+    check.add_argument("--date", type=date.fromisoformat, required=True)
+    check.add_argument("--sample", type=int, default=30)
+    check.add_argument("--seed", type=int, default=1)
+    check.set_defaults(func=cmd_fare_check)
 
     stats = commands.add_parser("stats", help="сводка по собранной базе")
     stats.set_defaults(func=cmd_stats)

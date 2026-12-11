@@ -82,10 +82,13 @@ input:disabled { background: #f5f3f0; color: var(--muted); }
 .card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: var(--accent-soft); }
 .card .times { display: flex; align-items: baseline; gap: 8px; font-size: 17px; font-weight: 600; }
 .card .times .dur { margin-left: auto; font-size: 13px; font-weight: 500; color: var(--muted); }
+.card .times .price { font-size: 14px; font-weight: 600; min-width: 64px; text-align: right; }
 .card .meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 12px; color: var(--muted); align-items: center; }
 .badge { border-radius: 99px; padding: 2px 8px; font-size: 11px; font-weight: 600; background: #f1eeea; color: var(--ink); }
 .badge.fast { background: #fde7d9; color: #9a3412; }
-.badge.simple { background: #dcfce7; color: #166534; }
+.badge.simple { background: #e0f2fe; color: #075985; }
+.badge.cheap { background: #dcfce7; color: #166534; }
+.badge.optimal { background: #ede9fe; color: #5b21b6; }
 .cat { border-radius: 4px; padding: 1px 6px; font-size: 11px; border: 1px solid var(--line); }
 
 .sheet { margin: 8px 0 2px; padding: 0; list-style: none; border-top: 1px dashed var(--line); }
@@ -95,6 +98,7 @@ input:disabled { background: #f5f3f0; color: var(--muted); }
 .sheet .walk { color: var(--muted); }
 .sheet .train-info { font-size: 12px; color: var(--muted); }
 .sheet .transfer { font-size: 12px; color: var(--accent); }
+.sheet .leg-price { font-size: 12px; color: var(--ink); }
 
 .credits { margin-top: auto; font-size: 11px; color: #a19b94; line-height: 1.5; }
 
@@ -130,6 +134,16 @@ input:disabled { background: #f5f3f0; color: var(--muted); }
 }
 
 .sub { margin: -4px 0 0 24px; }
+/* Два столбца: галочки в первой строке, поля — во второй, на одной высоте. */
+.limits { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto auto; grid-auto-flow: column; gap: 10px 12px; }
+.limit { display: contents; }
+.limit .sub { margin-top: 0; align-self: end; }
+.limit .hint { display: block; font-size: 12px; }
 .sub:has(input:disabled) { opacity: 0.55; }
 .check { align-items: flex-start; }
 .check input { margin-top: 2px; flex: none; }
+
+.all-options { display: flex; flex-direction: column; gap: 8px; }
+.all-options[open] { display: flex; }
+.all-options summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); padding: 4px 0; }
+.all-options .card { margin-top: 8px; }

@@ -1,0 +1,127 @@
+"""Модель цен: цена любого участка поезда по ценам от его конечных станций.
+
+Собираем у tutu цены от каждой конечной станции поездов до всех их остановок (`prices --refs`).
+Цену участка A → B поезда, который идёт из O в D, считаем так:
+
+    цена(A, B) = цена(O, B) + цена(A, D) − цена(O, D)
+
+Это точно для зонного тарифа вида «первая зона + ставка за каждую следующую» (так считают ЦППК
+и МТППК), для тарифа по километрам и для поездки через границу двух таких тарифов. Неточно — внутри
+особых зон (например, поездки в пределах Москвы по единой цене) и для нелинейных таблиц, поэтому
+точность проверяем на случайных участках (`fare-check`). Две станции в одной зоне формула оценила бы
+слишком дёшево (одной «надбавкой»), поэтому для них берём цену одной зоны — до ближайшей остановки
+следующей зоны.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from collections import Counter, defaultdict
+
+# Виды поездов tutu → ценовой класс. Комфорт, укороченные составы и Иволги — по билетам обычной электрички.
+PRICE_CLASS = {
+    "simple": "simple",
+    "comfort": "simple",
+    "simpleSixCarriages": "simple",
+    "ivolga": "simple",
+    "swallowBlue": "swallowBlue",
+    "swallow": "swallow",
+}
+# Дальние поезда tutu иногда показывает и в пригородном поиске — это не наш транспорт.
+EXCLUDED_VEHICLES = {"sapsan", "distant", "twoStorey", "aeroexpress"}
+
+# Если номер поезда не нашёлся в ценах — класс по типу поезда tutu (см. parse.TRAIN_TYPES).
+CLASS_BY_TYPE = {1: "simple", 12: "simple", 21: "simple", 16: "simple", 17: "simple",
+                 18: "simple", 19: "simple", 20: "simple", 22: "simple",
+                 8: "swallowBlue", 15: "swallowBlue", 7: "swallow"}
+
+
+def normalize_number(number: str) -> str:
+    """«724В», «6407 Р» → «724», «6407»: буквы у tutu в поиске есть, в расписаниях — нет."""
+    return re.sub(r"[^\d/]", "", number or "")
+
+
+def price_class(vehicle: str) -> str | None:
+    if vehicle in EXCLUDED_VEHICLES:
+        return None
+    return PRICE_CLASS.get(vehicle, vehicle)
+
+
+class FareTable:
+    """Измеренные цены: (класс, станция, станция) → копейки; пары неупорядоченные."""
+
+    def __init__(self) -> None:
+        self.prices: dict[tuple[str, str, str], int] = {}
+        self.conflicts: list[tuple[str, str, str, list[int]]] = []
+        self.class_by_number: dict[str, str] = {}
+        self.min_price: dict[str, int] = {}
+
+    @staticmethod
+    def key(cls: str, a: str, b: str) -> tuple[str, str, str]:
+        return (cls, a, b) if a <= b else (cls, b, a)
+
+    def get(self, cls: str, a: str, b: str) -> int | None:
+        if a == b:
+            return 0
+        return self.prices.get(self.key(cls, a, b))
+
+    def estimate(self, cls: str, stops: list[str], i: int, j: int, use_exact: bool = True) -> tuple[int, bool] | None:
+        """Цена участка stops[i] → stops[j] поезда с остановками stops: (копейки, измерена ли точно)."""
+        a, b = stops[i], stops[j]
+        exact = self.get(cls, a, b)
+        if use_exact and exact is not None:
+            return exact, True
+        o, d = stops[0], stops[-1]
+        ob, ad, od = self.get(cls, o, b), self.get(cls, a, d), self.get(cls, o, d)
+        if ob is None or ad is None or od is None:
+            return None
+        if ob == self.get(cls, o, a):
+            # A и B в одной зоне: платим за одну зону — как до ближайшей остановки следующей зоны.
+            for k in range(j + 1, len(stops)):
+                oc = self.get(cls, o, stops[k])
+                if oc is not None and oc > ob:
+                    ob = oc
+                    break
+        value = ob + ad - od
+        return (value if value > 0 else self.min_price.get(cls, 0)), False
+
+
+def load_fares(connection: sqlite3.Connection, service_date: str) -> FareTable:
+    table = FareTable()
+    seen: dict[tuple[str, str, str], Counter] = defaultdict(Counter)
+    numbers: dict[str, Counter] = defaultdict(Counter)
+    for a, b, number, vehicle, price in connection.execute(
+        "SELECT from_code, to_code, number, vehicle, price_kop FROM fares WHERE service_date = ?", (service_date,)
+    ):
+        cls = price_class(vehicle)
+        if cls is None or price is None:
+            continue
+        seen[FareTable.key(cls, a, b)][price] += 1
+        numbers[normalize_number(number)][cls] += 1
+    for key, counts in seen.items():
+        price, _ = counts.most_common(1)[0]
+        table.prices[key] = price
+        if len(counts) > 1:
+            table.conflicts.append((*key, sorted(counts)))
+    for key, price in table.prices.items():
+        cls = key[0]
+        table.min_price[cls] = min(table.min_price.get(cls, price), price)
+    table.class_by_number = {n: c.most_common(1)[0][0] for n, c in numbers.items()}
+    return table
+
+
+def trip_class(table: FareTable, number: str, type_code: int | None) -> str | None:
+    return table.class_by_number.get(normalize_number(number)) or CLASS_BY_TYPE.get(type_code or 0)
+
+
+def load_trips(connection: sqlite3.Connection, service_date: str) -> list[tuple[str, int | None, list[str]]]:
+    """Поезда дня: (номер, тип, станции остановок по порядку)."""
+    info = {h: (n, tc) for h, n, tc in connection.execute(
+        "SELECT train_hash, number, type_code FROM trains WHERE service_date = ?", (service_date,))}
+    stops: dict[str, list[str]] = defaultdict(list)
+    for h, code in connection.execute(
+        "SELECT train_hash, station_code FROM stop_times WHERE service_date = ?"
+        " AND (arrival IS NOT NULL OR departure IS NOT NULL) ORDER BY train_hash, seq", (service_date,)):
+        stops[h].append(code)
+    return [(*info[h], s) for h, s in stops.items() if h in info and len(s) >= 2]

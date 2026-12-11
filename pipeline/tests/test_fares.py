@@ -1,0 +1,68 @@
+import unittest
+
+from tuturu.fares import FareTable, normalize_number, price_class
+
+# Линия O … X … D: до границы X — зонный тариф ЦППК (61 ₽ за первую зону, +39 за каждую следующую),
+# после X — тариф по километрам, как в Тверской области. Цена через границу — сумма двух частей.
+ZONE = {"O": 0, "s1": 3, "s2": 4, "s2b": 4, "s3": 5, "s4": 10, "X": 11}
+KM_AFTER_X = {"X": 0, "t1": 1.5, "t2": 4.0, "D": 21.7}   # «рубли» тарифа по км от границы
+LINE = ["O", "s1", "s2", "s2b", "s3", "s4", "X", "t1", "t2", "D"]
+
+
+def zonal(a, b):
+    if a == b:
+        return 0
+    n = max(1, abs(ZONE[b] - ZONE[a]))  # в пределах одной зоны — как за одну
+    return 6100 + 3900 * (n - 1)
+
+
+def true_fare(a, b):
+    i, j = sorted((LINE.index(a), LINE.index(b)))
+    a, b = LINE[i], LINE[j]
+    if b in ZONE:
+        return zonal(a, b)
+    km = round((KM_AFTER_X[b] - KM_AFTER_X.get(a, 0)) * 1000)
+    return km if a in KM_AFTER_X else zonal(a, "X") + km
+
+
+class FareModelTest(unittest.TestCase):
+    def setUp(self):
+        self.table = FareTable()
+        for s in LINE[1:]:
+            self.table.prices[FareTable.key("simple", "O", s)] = true_fare("O", s)
+        for s in LINE[:-1]:
+            self.table.prices[FareTable.key("simple", s, "D")] = true_fare(s, "D")
+        self.table.min_price["simple"] = 6100
+
+    def test_every_pair_from_end_fares(self):
+        for i in range(len(LINE)):
+            for j in range(i + 1, len(LINE)):
+                fare, _ = self.table.estimate("simple", LINE, i, j)
+                self.assertEqual(fare, true_fare(LINE[i], LINE[j]), (LINE[i], LINE[j]))
+
+    def test_exact_pair_wins(self):
+        self.table.prices[FareTable.key("simple", "s1", "s2")] = 7000
+        self.assertEqual(self.table.estimate("simple", LINE, 1, 2), (7000, True))
+        self.assertEqual(self.table.estimate("simple", LINE, 1, 4), (true_fare("s1", "s3"), False))
+
+    def test_same_zone_costs_one_zone(self):
+        self.assertEqual(self.table.estimate("simple", LINE, 2, 3), (6100, False))
+
+    def test_missing_end_fare(self):
+        self.assertIsNone(self.table.estimate("swallowBlue", LINE, 1, 3))
+
+
+class HelpersTest(unittest.TestCase):
+    def test_numbers(self):
+        self.assertEqual(normalize_number("724В"), "724")
+        self.assertEqual(normalize_number("6407 Р"), "6407")
+        self.assertEqual(normalize_number("7960/7962"), "7960/7962")
+
+    def test_classes(self):
+        self.assertEqual(price_class("comfort"), "simple")
+        self.assertEqual(price_class("swallowBlue"), "swallowBlue")
+        self.assertIsNone(price_class("sapsan"))
+
+
+if __name__ == "__main__":
+    unittest.main()

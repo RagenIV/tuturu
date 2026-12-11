@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import http.client
 import http.cookiejar
 import sqlite3
 import time
@@ -132,7 +133,7 @@ class Fetcher:
                     raise FetchError(f"HTTP {error.code}: {url}") from error
                 retry_after = error.headers.get("Retry-After") if error.headers else None
                 wait = float(retry_after) if retry_after and retry_after.isdigit() else backoff
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as error:
                 if attempt == self.max_retries:
                     raise FetchError(f"{error}: {url}") from error
                 wait = backoff

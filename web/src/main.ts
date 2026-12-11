@@ -1,10 +1,12 @@
 import "./style.css";
 import { clock, duration, parseClock } from "./engine/format";
 import { Network, type Category, type RawNetwork } from "./engine/network";
-import { DEFAULT_TRANSFER_MINUTES, searchWindow, type Journey } from "./engine/raptor";
+import { DEFAULT_TRANSFER_MINUTES, pickBest, searchWindow, type Journey } from "./engine/raptor";
 import { MapView, ROUTE_COLOR } from "./map";
+import { costFunction, journeyPrice, legPrice, priceText, rub, type Profile } from "./pricing";
 
 const SETTINGS_KEY = "tuturu.settings.v2";
+const DEFAULT_RUB_PER_HOUR = 300;
 const CATEGORIES: Category[] = ["electric", "electric_seat", "swallow", "swallow_seat"];
 // Льготник по умолчанию едет бесплатно везде. Для мест и Ласточек льгота зависит от региона и вида льготы
 // (см. «Открытые вопросы» в PLAN.md) — если у вас иначе, снимите галочку и впишите свои скидки.
@@ -84,6 +86,7 @@ async function main(): Promise<void> {
     }
     if (from === to) return showMessage("Станции отправления и назначения совпадают.");
     saveSettings();
+    const profile = readProfile();
     const started = performance.now();
     const journeys = searchWindow(net, [from], [to], parseClock(field<HTMLInputElement>("time").value),
       Number(field<HTMLSelectElement>("window").value) * 60, {
@@ -91,8 +94,10 @@ async function main(): Promise<void> {
           ? undefined : Number(field<HTMLInputElement>("maxTransfers").value),
         minTransferMinutes: field<HTMLInputElement>("autoBuffer").checked
           ? DEFAULT_TRANSFER_MINUTES : Number(field<HTMLInputElement>("buffer").value),
+        cost: costFunction(net, profile),
       });
-    renderResults(net, mapView, journeys, from, to, performance.now() - started);
+    const rate = Number(field<HTMLInputElement>("rubPerHour").value) || DEFAULT_RUB_PER_HOUR;
+    renderResults(net, mapView, journeys, from, to, performance.now() - started, profile, rate);
   }
 }
 
@@ -104,7 +109,19 @@ function showMessage(text: string): void {
   results.append(p);
 }
 
-function renderResults(net: Network, mapView: MapView, journeys: Journey[], from: number, to: number, ms: number): void {
+function readProfile(): Profile {
+  const discounts = {} as Profile["discounts"];
+  for (const c of CATEGORIES) {
+    const value = Number(field<HTMLInputElement>(`d_${c}`).value);
+    discounts[c] = Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
+  }
+  return { discounts };
+}
+
+function renderResults(
+  net: Network, mapView: MapView, journeys: Journey[], from: number, to: number, ms: number,
+  profile: Profile, rate: number,
+): void {
   results.innerHTML = "";
   mapView.showJourney(undefined);
   const head = document.createElement("p");
@@ -117,45 +134,74 @@ function renderResults(net: Network, mapView: MapView, journeys: Journey[], from
     results.prepend(head);
     return;
   }
-  const fastest = journeys.reduce((a, b) => (b.duration < a.duration ? b : a));
-  const simplest = journeys.reduce((a, b) => (b.transfers < a.transfers || (b.transfers === a.transfers && b.duration < a.duration) ? b : a));
+  const { fastest, cheapest, optimal } = pickBest(journeys, rate)!;
+  const anyCost = journeys.some((j) => j.cost > 0);
+  const badgesOf = (j: Journey): [string, string][] => {
+    const badges: [string, string][] = [];
+    if (anyCost && j === optimal) badges.push(["Оптимальный", "badge optimal"]);
+    if (j === fastest) badges.push(["Самый быстрый", "badge fast"]);
+    if (j === cheapest && cheapest.cost < fastest.cost) badges.push(["Самый дешёвый", "badge cheap"]);
+    return badges;
+  };
 
-  const cards: HTMLButtonElement[] = [];
-  journeys.forEach((j) => {
+  const cards: { card: HTMLButtonElement; journey: Journey }[] = [];
+  const makeCard = (j: Journey): HTMLButtonElement => {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "card";
     const times = document.createElement("div");
     times.className = "times";
-    times.innerHTML = `<span></span><span class="dur"></span>`;
+    times.innerHTML = `<span></span><span class="dur"></span><span class="price"></span>`;
     times.children[0]!.textContent = `${clock(j.departure)} → ${clock(j.arrival)}`;
     times.children[1]!.textContent = duration(j.duration);
+    const price = journeyPrice(net, j, profile);
+    times.children[2]!.textContent = priceText(price.pay, price.approximate);
+    if (price.pay === 0 && Number.isFinite(price.full) && price.full > 0) {
+      (times.children[2] as HTMLElement).title = `Полная цена ${price.approximate ? "≈ " : ""}${rub(price.full)}`;
+    }
     const meta = document.createElement("div");
     meta.className = "meta";
-    const badges: [string, string][] = [];
-    if (j === fastest) badges.push(["Самый быстрый", "badge fast"]);
-    if (j === simplest && j.transfers < fastest.transfers) badges.push(["Меньше пересадок", "badge simple"]);
-    for (const [text, cls] of badges) meta.append(span(text, cls));
+    for (const [text, cls] of badgesOf(j)) meta.append(span(text, cls));
     meta.append(span(j.transfers === 0 ? "без пересадок" : `пересадок: ${j.transfers}`));
     const cats = new Set(j.legs.flatMap((l) => (l.kind === "train" ? [l.trip.category] : [])));
     for (const c of cats) meta.append(span(net.raw.meta.categories[c], "cat"));
     card.append(times, meta);
     card.addEventListener("click", () => {
       const open = card.classList.contains("selected");
-      cards.forEach((c) => { c.classList.remove("selected"); c.querySelector(".sheet")?.remove(); });
+      cards.forEach(({ card: c }) => { c.classList.remove("selected"); c.querySelector(".sheet")?.remove(); });
       if (open) return mapView.showJourney(undefined);
       card.classList.add("selected");
-      card.append(routeSheet(net, j));
+      card.append(routeSheet(net, j, profile));
       mapView.showJourney(j);
     });
-    cards.push(card);
-    results.append(card);
-  });
-  cards[journeys.indexOf(fastest)]!.click();
+    cards.push({ card, journey: j });
+    return card;
+  };
+
+  // Сверху — лучшие варианты, ниже — все, по времени отправления.
+  const picks = [...new Set([optimal, fastest, cheapest])].filter((j) => badgesOf(j).length > 0);
+  for (const j of picks) results.append(makeCard(j));
+  if (anyCost) {
+    const note = document.createElement("p");
+    note.className = "summary-line";
+    note.textContent = `Оптимальный — меньше всего «цена + ${rate} ₽ за каждый час в пути».`;
+    results.append(note);
+  }
+  const rest = journeys.filter((j) => !picks.includes(j));
+  if (rest.length) {
+    const all = document.createElement("details");
+    all.className = "all-options";
+    const summary = document.createElement("summary");
+    summary.textContent = `Другие варианты: ${rest.length}`;
+    all.append(summary);
+    for (const j of rest) all.append(makeCard(j));
+    results.append(all);
+  }
+  cards[0]!.card.click();
 }
 
 /** Полный маршрутный лист: поезда, пересадки, пешие переходы. */
-function routeSheet(net: Network, j: Journey): HTMLElement {
+function routeSheet(net: Network, j: Journey, profile: Profile): HTMLElement {
   const list = document.createElement("ol");
   list.className = "sheet";
   const row = (time: string, color: string, html: (cell: HTMLElement) => void) => {
@@ -179,12 +225,18 @@ function routeSheet(net: Network, j: Journey): HTMLElement {
       return;
     }
     const stops = leg.alightPos - leg.boardPos;
+    const { full, pay } = legPrice(net, leg, profile);
+    const fullText = full ? `${full.exact ? "" : "≈ "}${rub(full.kop)}` : "цена неизвестна";
+    const priceNote = pay === 0
+      ? `бесплатно${full ? ` (полная цена ${fullText})` : ""}`
+      : pay === full?.kop ? fullText : `${priceText(pay, !full?.exact)} со скидкой (полная ${fullText})`;
     row(clock(leg.departure), ROUTE_COLOR, (c) => {
-      c.innerHTML = `<strong></strong><div class="train-info"></div>`;
+      c.innerHTML = `<strong></strong><div class="train-info"></div><div class="leg-price"></div>`;
       c.querySelector("strong")!.textContent = from;
       c.querySelector(".train-info")!.textContent =
         `${net.raw.meta.categories[leg.trip.category]} № ${leg.trip.number} · ${leg.trip.carrier || "перевозчик не указан"} · ` +
         `${stops} ${plural(stops, "перегон", "перегона", "перегонов")}, ${duration(leg.arrival - leg.departure)}`;
+      c.querySelector(".leg-price")!.textContent = `Билет: ${priceNote}`;
     });
     row(clock(leg.arrival), ROUTE_COLOR, (c) => {
       c.innerHTML = `<strong></strong>`;
