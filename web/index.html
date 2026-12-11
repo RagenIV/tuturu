@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>tuturu — маршруты на электричках</title>
+  </head>
+  <body>
+    <aside class="panel">
+      <header class="brand">
+        <h1>tuturu</h1>
+        <p>Маршруты только на электричках и Ласточках</p>
+      </header>
+
+      <form id="search" class="search" autocomplete="off">
+        <div class="stations">
+          <label>Откуда
+            <input name="from" list="station-names" placeholder="Станция отправления" required />
+          </label>
+          <button type="button" id="swap" class="swap" title="Поменять местами" aria-label="Поменять местами">⇅</button>
+          <label>Куда
+            <input name="to" list="station-names" placeholder="Станция назначения" required />
+          </label>
+        </div>
+        <datalist id="station-names"></datalist>
+
+        <div class="row">
+          <label>Дата
+            <input name="date" type="date" disabled />
+          </label>
+          <label>Отправление с
+            <input name="time" type="time" value="06:00" required />
+          </label>
+          <label>Окно
+            <select name="window">
+              <option value="3">3 ч</option>
+              <option value="6" selected>6 ч</option>
+              <option value="12">12 ч</option>
+              <option value="24">сутки</option>
+            </select>
+          </label>
+        </div>
+
+        <details class="more">
+          <summary>Пересадки и стоимость</summary>
+          <label class="check">
+            <input name="unlimitedTransfers" type="checkbox" checked />
+            Пересадок сколько угодно
+          </label>
+          <label class="sub">Пересадок не больше
+            <input name="maxTransfers" type="number" min="0" max="20" value="2" disabled />
+          </label>
+
+          <label class="check">
+            <input name="autoBuffer" type="checkbox" checked />
+            Запас на пересадку по умолчанию: 5 мин на той же станции, между разными — плюс время пешком
+          </label>
+          <label class="sub">Запас на пересадку, мин <span class="hint">между станциями прибавится время пешком</span>
+            <input name="buffer" type="number" min="0" max="60" value="5" disabled />
+          </label>
+
+          <label class="check">
+            <input name="privileged" type="checkbox" checked />
+            Льготник: бесплатно во всех категориях
+          </label>
+          <fieldset class="discounts" disabled>
+            <legend>Скидка по категориям, %</legend>
+            <label>Электричка <input name="d_electric" type="number" min="0" max="100" value="100" /></label>
+            <label>Электричка с местом <input name="d_electric_seat" type="number" min="0" max="100" value="100" /></label>
+            <label>Ласточка <input name="d_swallow" type="number" min="0" max="100" value="100" /></label>
+            <label>Ласточка с местом <input name="d_swallow_seat" type="number" min="0" max="100" value="100" /></label>
+          </fieldset>
+          <label>Готов доплатить за час экономии, ₽ <span class="hint">необязательно</span>
+            <input name="rubPerHour" type="number" min="0" step="50" placeholder="300" />
+          </label>
+          <p class="note">Цены пока не считаются — это следующий этап. Настройки сохранятся.</p>
+        </details>
+
+        <button type="submit" class="go">Найти маршрут</button>
+      </form>
+
+      <section id="results" class="results" aria-live="polite"></section>
+
+      <footer class="credits" id="credits"></footer>
+    </aside>
+
+    <main class="map-wrap">
+      <div id="map"></div>
+      <div id="legend" class="legend"></div>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

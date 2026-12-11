@@ -5,7 +5,7 @@
   stations:  [[код, название, широта, долгота, приблизительно?], ...] — индекс в списке = id станции
   trips:     [[номер, категория, перевозчик, [[id станции, прибытие, отправление], ...]], ...]
              времена — минуты от базового момента (полночь даты по Москве), могут быть < 0 и > 1440
-  footpaths: [[id станции, id станции, минуты пешком, метры], ...] — в обе стороны одной записью
+  footpaths: [[id станции, id станции, минуты пешком без запаса, метры], ...] — в обе стороны одной записью
 """
 
 from __future__ import annotations
@@ -32,15 +32,18 @@ CATEGORY_NAMES = {
     "swallow_seat": "Ласточка с местом",
 }
 
+# tutu не указывает перевозчика у «Иволг» МЦД; МЦД обслуживает ЦППК — подставляем это как вывод, не как данные tutu.
+INFERRED_CARRIER_BY_TYPE = dict.fromkeys([18, 19, 20], "ЦППК (МЦД)")
+
 MSK = timezone(timedelta(hours=3))
 WALK_MAX_KM = 1.5           # дальше пешком между станциями не предлагаем
 WALK_SPEED_KMH = 4.5
 WALK_DETOUR = 1.3           # улицы не идут по прямой
-WALK_BUFFER_MIN = 3         # выйти с платформы, найти вход на другую
 
 
 def walk_minutes(km: float) -> int:
-    return round(km * WALK_DETOUR / WALK_SPEED_KMH * 60) + WALK_BUFFER_MIN
+    """Чистое время пешком; запас на пересадку движок прибавляет сам (его задаёт пользователь)."""
+    return round(km * WALK_DETOUR / WALK_SPEED_KMH * 60)
 
 
 def export_network(db: sqlite3.Connection, service_date: str, out: Path) -> dict:
@@ -79,7 +82,7 @@ def export_network(db: sqlite3.Connection, service_date: str, out: Path) -> dict
         if len(stops) < 2:
             skipped += 1
             continue
-        carrier = "/".join(json.loads(carriers or "[]"))
+        carrier = "/".join(json.loads(carriers or "[]")) or INFERRED_CARRIER_BY_TYPE.get(type_code, "")
         trips.append([number, CATEGORY_BY_TYPE.get(type_code, "electric"), carrier, stops])
 
     footpaths = []

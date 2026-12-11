@@ -5,10 +5,16 @@
 
 import type { Footpath, Network, Trip } from "./network";
 
+/** Запас на пересадку по умолчанию, минут. */
+export const DEFAULT_TRANSFER_MINUTES = 5;
+
 export interface SearchOptions {
-  /** Сколько пересадок максимум (поездов будет на одну больше). */
+  /** Сколько пересадок максимум (поездов будет на одну больше). Не задано — без ограничения. */
   maxTransfers?: number;
-  /** Запас на пересадку на той же станции, минут. */
+  /**
+   * Запас на пересадку, минут: на той же станции — ровно он, между разными станциями —
+   * он плюс время пешком. По умолчанию DEFAULT_TRANSFER_MINUTES.
+   */
   minTransferMinutes?: number;
 }
 
@@ -47,7 +53,7 @@ const INF = 0x3fffffff;
 type Label =
   | { kind: "origin"; time: number }
   | { kind: "trip"; time: number; round: number; trip: number; boardStop: number; boardPos: number; alightPos: number }
-  | { kind: "walk"; time: number; round: number; fromStop: number; path: Footpath };
+  | { kind: "walk"; time: number; round: number; fromStop: number; path: Footpath; minutes: number };
 
 /** Одна «вспышка» RAPTOR: выезжаем со станций origins не раньше их времени. */
 export function raptor(
@@ -55,8 +61,10 @@ export function raptor(
   origins: Map<number, number>,
   options: SearchOptions = {},
 ): (Label | undefined)[][] {
-  const maxRounds = (options.maxTransfers ?? 4) + 1;
-  const transferBuffer = options.minTransferMinutes ?? 3;
+  // Без ограничения раунды идут, пока что-то улучшается: время прибытия только уменьшается, так что это конечно.
+  const maxRounds = options.maxTransfers === undefined ? Infinity : options.maxTransfers + 1;
+  const transferBuffer = options.minTransferMinutes ?? DEFAULT_TRANSFER_MINUTES;
+  const walkMinutes = (path: Footpath) => path.minutes + transferBuffer;
   const n = net.stations.length;
   const best = new Int32Array(n).fill(INF);
   const rounds: (Label | undefined)[][] = [];
@@ -73,9 +81,10 @@ export function raptor(
   // Пешком от станции отправления до соседней тоже можно.
   for (const stop of [...marked]) {
     for (const path of net.footpaths[stop]!) {
-      const time = round0[stop]!.time + path.minutes;
+      const minutes = walkMinutes(path);
+      const time = round0[stop]!.time + minutes;
       if (time < best[path.to]!) {
-        round0[path.to] = { kind: "walk", time, round: 0, fromStop: stop, path };
+        round0[path.to] = { kind: "walk", time, round: 0, fromStop: stop, path, minutes };
         best[path.to] = time;
         marked.add(path.to);
       }
@@ -131,9 +140,10 @@ export function raptor(
     for (const stop of [...improved]) {
       const label = current[stop]!;
       for (const path of net.footpaths[stop]!) {
-        const time = label.time + path.minutes;
+        const minutes = walkMinutes(path);
+        const time = label.time + minutes;
         if (time < best[path.to]!) {
-          current[path.to] = { kind: "walk", time, round: k, fromStop: stop, path };
+          current[path.to] = { kind: "walk", time, round: k, fromStop: stop, path, minutes };
           best[path.to] = time;
           improved.add(path.to);
         }
@@ -182,7 +192,7 @@ function reconstruct(
     } else {
       legs.push({
         kind: "walk", from: label.fromStop, to: stop,
-        departure: label.time - label.path.minutes, arrival: label.time, meters: label.path.meters,
+        departure: label.time - label.minutes, arrival: label.time, meters: label.path.meters,
       });
       stop = label.fromStop;
       label = rounds[label.round]![stop];
@@ -221,11 +231,13 @@ export function searchWindow(
   // Моменты, когда имеет смысл выезжать: отправления поездов со станций отправления
   // (и с соседних, куда можно дойти пешком) внутри окна.
   const starts = new Set<number>();
-  const startStops = new Map<number, number>(); // станция → минут пешком от точки отправления
+  const startStops = new Map<number, number>(); // станция → минут пешком (с запасом) от точки отправления
+  const buffer = options.minTransferMinutes ?? DEFAULT_TRANSFER_MINUTES;
   for (const s of from) {
     startStops.set(s, 0);
     for (const p of net.footpaths[s]!) {
-      if (!startStops.has(p.to) || startStops.get(p.to)! > p.minutes) startStops.set(p.to, p.minutes);
+      const walk = p.minutes + buffer;
+      if (!startStops.has(p.to) || startStops.get(p.to)! > walk) startStops.set(p.to, walk);
     }
   }
   for (const [stop, walk] of startStops) {

@@ -48,8 +48,48 @@ describe("RAPTOR", () => {
     );
     const [j] = searchWindow(net, [A], [D], t(7), 120);
     expect(j!.legs.map((l) => l.kind)).toEqual(["train", "walk", "train"]);
-    expect(j!.legs[1]).toMatchObject({ from: C, to: E, meters: 500, arrival: t(9, 9) });
+    // 9 мин пешком + 5 мин запаса по умолчанию
+    expect(j!.legs[1]).toMatchObject({ from: C, to: E, meters: 500, departure: t(9), arrival: t(9, 14) });
     expect(j!.transfers).toBe(1);
+  });
+
+  it("по умолчанию закладывает 5 минут на пересадку на той же станции", () => {
+    const net = network([
+      ["1", "electric", "", [[A, null, t(8)], [B, t(9), null]]],
+      ["2", "electric", "", [[B, null, t(9, 4)], [C, t(9, 30), null]]],
+      ["3", "electric", "", [[B, null, t(9, 5)], [C, t(9, 40), null]]],
+    ]);
+    const [j] = searchWindow(net, [A], [C], t(7), 120);
+    expect(j!.arrival).toBe(t(9, 40));
+  });
+
+  it("между станциями запас прибавляется к времени пешком и меняется вместе с ним", () => {
+    const net = network(
+      [
+        ["1", "electric", "", [[A, null, t(8)], [C, t(9), null]]],
+        ["2", "swallow", "", [[E, null, t(9, 12)], [D, t(10), null]]],
+      ],
+      [[C, E, 9, 500]],
+    );
+    expect(searchWindow(net, [A], [D], t(7), 120)).toHaveLength(0); // 9 + 5 > 12
+    const [j] = searchWindow(net, [A], [D], t(7), 120, { minTransferMinutes: 2 });
+    expect(j!.legs[1]).toMatchObject({ arrival: t(9, 11) });
+  });
+
+  it("по умолчанию не ограничивает число пересадок", () => {
+    // Линия из 8 станций, каждый перегон — свой поезд: доехать можно только с 6 пересадками.
+    const trips: RawNetwork["trips"] = [];
+    for (let i = 0; i < 7; i++) trips.push([`c${i}`, "electric", "", [[i, null, t(8 + i)], [i + 1, t(8 + i, 30), null]]]);
+    const net = new Network({
+      version: 1,
+      meta: { serviceDate: "2026-12-15", base: "2026-12-15T00:00:00+03:00", categories: {} as never, attribution: [] },
+      stations: Array.from({ length: 8 }, (_, i) => [`S${i}`, `S${i}`, 57 + i / 100, 34, 0]),
+      trips,
+      footpaths: [],
+    });
+    const [j] = searchWindow(net, [0], [7], t(7), 120);
+    expect(j!.transfers).toBe(6);
+    expect(searchWindow(net, [0], [7], t(7), 120, { maxTransfers: 5 })).toHaveLength(0);
   });
 
   it("оставляет и быстрый вариант с пересадкой, и медленный прямой", () => {

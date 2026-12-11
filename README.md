@@ -14,7 +14,7 @@
   - `tuturu/osm.py`, `tuturu/geo.py` — станции из OpenStreetMap и сопоставление со станциями tutu
   - `tuturu/export.py` — выгрузка сети в JSON для сайта
   - `tests/` — тесты на сохранённых ответах tutu
-- `web/` — сайт и движок поиска (TypeScript): `src/engine/network.ts` — модель сети, `src/engine/raptor.ts` — поиск
+- `web/` — сайт и движок поиска (TypeScript): `src/engine/network.ts` — модель сети, `src/engine/raptor.ts` — поиск, `src/map.ts` — карта (MapLibre, подложка OpenFreeMap), `src/main.ts` — форма и выдача
 - `data/` — кэш и база (в git не попадает)
 
 ## Запуск
@@ -47,4 +47,16 @@ npx vite-node scripts/route.ts "Тверь" "Бологое-Московское
 
 ```powershell
 npx vitest run
+```
+
+Сайт локально (из папки `web`), откроется на http://localhost:5173:
+
+```powershell
+npm run dev
+```
+
+Собрать статический сайт в `web/dist` и проверить сборку на http://localhost:4173:
+
+```powershell
+npm run build; npm run preview
 ```

@@ -14,7 +14,8 @@ const to = net.stationByName(toName);
 if (!from || !to) throw new Error(`станция не найдена: ${!from ? fromName : toName}`);
 
 const started = performance.now();
-const journeys = searchWindow(net, [from.id], [to.id], parseClock(at), Number(windowHours) * 60, { maxTransfers: Number(process.env.MAX_TRANSFERS ?? 4) });
+const maxTransfers = process.env.MAX_TRANSFERS ? Number(process.env.MAX_TRANSFERS) : undefined;
+const journeys = searchWindow(net, [from.id], [to.id], parseClock(at), Number(windowHours) * 60, { maxTransfers });
 const ms = performance.now() - started;
 
 console.log(`${from.name} → ${to.name}, ${raw.meta.serviceDate}, отправление ${at}–+${windowHours} ч: вариантов ${journeys.length} (${ms.toFixed(0)} мс)`);
