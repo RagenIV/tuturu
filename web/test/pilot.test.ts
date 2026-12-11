@@ -67,5 +67,5 @@ describe.skipIf(!available)("пилот: случайные запросы", () 
       compared += range.length;
     }
     expect(compared).toBeGreaterThan(5);
-  });
+  }, 60_000); // ~1450 поминутных поисков по неделе рейсов
 });

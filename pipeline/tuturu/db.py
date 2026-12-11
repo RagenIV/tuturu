@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS station_departures (
     PRIMARY KEY (station_code, service_date, train_hash, departure)
 );
 
+-- Страница поезда (шаблон остановок, обычное расписание); service_date — день отправления с первой
+-- остановки. Расписание рейсов по дням с изменениями — в runs/run_stops (runs.py).
 CREATE TABLE IF NOT EXISTS trains (
     train_hash    TEXT NOT NULL,
     service_date  TEXT NOT NULL,
@@ -144,6 +146,18 @@ def save_station_timetable(
         ],
     )
     db.commit()
+
+
+def run_start(times: list[tuple[datetime | None, datetime | None]]) -> str:
+    """День рейса — дата отправления с первой станции, где поезд останавливается."""
+    for arr, dep in times:
+        if dep or arr:
+            return (dep or arr).date().isoformat()
+    raise ValueError("у рейса нет ни одного времени")
+
+
+def has_train(db: sqlite3.Connection, train_hash: str) -> bool:
+    return db.execute("SELECT 1 FROM trains WHERE train_hash = ? LIMIT 1", (train_hash,)).fetchone() is not None
 
 
 def save_train(

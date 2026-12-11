@@ -89,8 +89,14 @@ class Bag {
   }
 
   dominates(label: Label): boolean {
-    const at = this.at(label);
-    return this.labels.some((x) => this.at(x) <= at && x.cost <= label.cost && x.round <= label.round);
+    return this.dominatesValues(this.at(label), label.time, label.cost, label.round);
+  }
+
+  /** То же без объекта варианта: ready и time — готовность и прибытие. */
+  dominatesValues(ready: number, time: number, cost: number, round: number): boolean {
+    const at = this.byArrival ? time : ready;
+    for (const x of this.labels) if (this.at(x) <= at && x.cost <= cost && x.round <= round) return true;
+    return false;
   }
 
   add(label: Label): boolean {
@@ -191,6 +197,8 @@ function rangeMcRaptor(
         for (const r of route) {
           const trip = net.trips[pattern.trips[r.tripIdx]!]!;
           const legCost = costOf(trip, r.boardPos, pos);
+          const arrival = trip.arr[pos]!, cost = r.from.cost + legCost;
+          if (atTargets.dominatesValues(arrival, arrival, cost, k) || best[stop]!.dominatesValues(arrival + buffer, arrival, cost, k)) continue;
           const label: Label = {
             time: trip.arr[pos]!, ready: trip.arr[pos]! + buffer, cost: r.from.cost + legCost, round: k, stop,
             prev: r.from,

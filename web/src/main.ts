@@ -25,6 +25,14 @@ async function main(): Promise<void> {
   }
   const raw = (await response.json()) as RawNetwork;
   const net = new Network(raw);
+  const firstDate = net.date, lastDate = raw.meta.lastDate ?? net.date;
+  // Сеть на каждый день поиска строим один раз: рейсы этого дня, накануне и двух следующих.
+  const byDate = new Map<string, Network>([[net.date, net]]);
+  const networkFor = (date: string): Network => {
+    let n = byDate.get(date);
+    if (!n) byDate.set(date, (n = new Network(raw, date)));
+    return n;
+  };
   results.innerHTML = "";
 
   // Станции для подсказок: в одинаковых названиях показываем код, чтобы их различать.
@@ -48,9 +56,14 @@ async function main(): Promise<void> {
   const resolve = (text: string): number | undefined =>
     names.get(text.trim().toLowerCase()) ?? net.stationByName(text)?.id;
 
-  field<HTMLInputElement>("date").value = raw.meta.serviceDate;
+  const dateField = field<HTMLInputElement>("date");
+  dateField.min = firstDate;
+  dateField.max = lastDate;
+  const today = new Date().toISOString().slice(0, 10);
+  dateField.value = today >= firstDate && today <= lastDate ? today : firstDate;
+  const period = firstDate === lastDate ? dayText(firstDate) : `${dayText(firstDate)} — ${dayText(lastDate)}`;
   document.querySelector("#credits")!.textContent =
-    `Данные на ${raw.meta.serviceDate}. ${raw.meta.attribution.join(" · ")} · Подложка: OpenFreeMap`;
+    `Расписание на ${period}. ${raw.meta.attribution.join(" · ")} · Подложка: OpenFreeMap`;
 
   const mapView = new MapView(document.querySelector("#map")!, net, {
     onFrom: (id) => { field<HTMLInputElement>("from").value = label(id); maybeSearch(); },
@@ -85,20 +98,32 @@ async function main(): Promise<void> {
       return;
     }
     if (from === to) return showMessage("Станции отправления и назначения совпадают.");
+    const date = dateField.value;
+    if (!date || date < firstDate || date > lastDate) {
+      return showMessage(`Расписание есть на ${period}. Выберите дату из этих дней.`);
+    }
     saveSettings();
+    const dayNet = networkFor(date);
     const profile = readProfile();
     const started = performance.now();
-    const journeys = searchWindow(net, [from], [to], parseClock(field<HTMLInputElement>("time").value),
+    const journeys = searchWindow(dayNet, [from], [to], parseClock(field<HTMLInputElement>("time").value),
       Number(field<HTMLSelectElement>("window").value) * 60, {
         maxTransfers: field<HTMLInputElement>("unlimitedTransfers").checked
           ? undefined : Number(field<HTMLInputElement>("maxTransfers").value),
         minTransferMinutes: field<HTMLInputElement>("autoBuffer").checked
           ? DEFAULT_TRANSFER_MINUTES : Number(field<HTMLInputElement>("buffer").value),
-        cost: costFunction(net, profile),
+        cost: costFunction(dayNet, profile),
       });
     const rate = Number(field<HTMLInputElement>("rubPerHour").value) || DEFAULT_RUB_PER_HOUR;
-    renderResults(net, mapView, journeys, from, to, performance.now() - started, profile, rate);
+    renderResults(dayNet, mapView, journeys, from, to, performance.now() - started, profile, rate, lastDate);
   }
+}
+
+/** «вт, 15 декабря» */
+function dayText(date: string): string {
+  return new Date(`${date}T00:00:00Z`).toLocaleDateString("ru-RU", {
+    weekday: "short", day: "numeric", month: "long", timeZone: "UTC",
+  });
 }
 
 function showMessage(text: string): void {
@@ -120,17 +145,18 @@ function readProfile(): Profile {
 
 function renderResults(
   net: Network, mapView: MapView, journeys: Journey[], from: number, to: number, ms: number,
-  profile: Profile, rate: number,
+  profile: Profile, rate: number, lastDate: string,
 ): void {
   results.innerHTML = "";
   mapView.showJourney(undefined);
   const head = document.createElement("p");
   head.className = "summary-line";
-  head.textContent = `${net.stations[from]!.name} → ${net.stations[to]!.name}: вариантов ${journeys.length} · ${ms.toFixed(0)} мс`;
+  head.textContent = `${net.stations[from]!.name} → ${net.stations[to]!.name}, ${dayText(net.date)}: ` +
+    `вариантов ${journeys.length} · ${ms.toFixed(0)} мс`;
   results.append(head);
   if (!journeys.length) {
-    showMessage("В этом окне на электричках не доехать. Попробуйте окно побольше, другое время или больше пересадок. " +
-      "Пока в данных один день, так что поездки с ночёвкой не находятся.");
+    showMessage("В этом окне на электричках не доехать. Попробуйте окно побольше, другое время или больше пересадок." +
+      (net.date === lastDate ? ` Расписание собрано по ${dayText(lastDate)}, поэтому поездки, которые идут дальше, не находятся.` : ""));
     results.prepend(head);
     return;
   }

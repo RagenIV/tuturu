@@ -11,13 +11,20 @@ export type RawTrip = [
   priceClass?: string | null,
   fareFrom?: string,
   fareTo?: string,
+  /** Дни рейса: бит i — выходит в день meta.calendarStart + i. Нет поля — рейс только в день расписания. */
+  days?: number,
 ];
 
 export interface RawNetwork {
-  version: 1 | 2;
+  version: 1 | 2 | 3;
   meta: {
-    serviceDate: string;
-    base: string;
+    /** v1–2: один день расписания. */
+    serviceDate?: string;
+    base?: string;
+    /** v3: дни, на которые есть расписание, и от какого дня считаются биты календаря рейсов. */
+    firstDate?: string;
+    lastDate?: string;
+    calendarStart?: string;
     categories: Record<Category, string>;
     attribution: string[];
   };
@@ -54,7 +61,9 @@ export interface Trip {
   fareFrom?: string;
   fareTo?: string;
   pattern: number;
-  /** Время по позициям шаблона, минуты от meta.base. */
+  /** Рейс выходит в день поиска + day (−1 — накануне, 1 — на следующий день). */
+  day: number;
+  /** Время по позициям шаблона, минуты от полуночи дня поиска (по Москве). */
   arr: Int32Array;
   dep: Int32Array;
 }
@@ -73,7 +82,12 @@ export interface Footpath {
   meters: number;
 }
 
+/** На сколько дней вокруг дня поиска разворачиваем рейсы: накануне (идут после полуночи) и два дня вперёд. */
+const DAY_OFFSETS = [-1, 0, 1, 2];
+
 export class Network {
+  /** День поиска (YYYY-MM-DD): время в сети — минуты от его полуночи. */
+  readonly date: string;
   readonly stations: Station[];
   readonly trips: Trip[] = [];
   readonly patterns: Pattern[] = [];
@@ -81,8 +95,14 @@ export class Network {
   /** Для каждой станции: в каких шаблонах она есть и на какой позиции. */
   readonly patternsAtStop: { pattern: number; pos: number }[][];
   private readonly fareByPair = new Map<string, number>();
+  /**
+   * Кэш цен участков: поиск спрашивает цену миллион раз, а различных участков — тысячи. Ключ — шаблон
+   * и тариф поезда (класс и концы маршрута); значение — цены по (посадка × длина шаблона + высадка), null — неизвестна.
+   */
+  private readonly fareCache = new Map<string, (Fare | null | undefined)[]>();
 
-  constructor(readonly raw: RawNetwork) {
+  constructor(readonly raw: RawNetwork, date?: string) {
+    this.date = date ?? raw.meta.firstDate ?? raw.meta.serviceDate ?? "";
     this.stations = raw.stations.map(([code, name, lat, lon, approx], id) => ({
       id, code, name, lat, lon, approximate: approx === 1,
     }));
@@ -101,22 +121,28 @@ export class Network {
 
   private buildPatterns(): void {
     const groups = new Map<string, Trip[]>();
-    this.raw.trips.forEach(([number, category, carrier, stops, priceClass, fareFrom, fareTo]) => {
-      const arr = new Int32Array(stops.length);
-      const dep = new Int32Array(stops.length);
-      stops.forEach(([, a, d], i) => {
-        arr[i] = a ?? d!; // у начальной остановки нет прибытия
-        dep[i] = d ?? a!; // у конечной нет отправления
-      });
-      const trip: Trip = {
-        id: this.trips.length, number, category, carrier, pattern: -1, arr, dep,
-        priceClass: priceClass ?? undefined, fareFrom, fareTo,
-      };
-      this.trips.push(trip);
-      const key = stops.map(([s]) => s).join(",");
-      const group = groups.get(key) ?? [];
-      group.push(trip);
-      groups.set(key, group);
+    const start = this.raw.meta.calendarStart;
+    const dayIndex = start ? daysBetween(start, this.date) : 0;
+    this.raw.trips.forEach(([number, category, carrier, stops, priceClass, fareFrom, fareTo, days]) => {
+      for (const day of DAY_OFFSETS) {
+        if (days === undefined ? day !== 0 : !runsOn(days, dayIndex + day)) continue;
+        const shift = day * 1440;
+        const arr = new Int32Array(stops.length);
+        const dep = new Int32Array(stops.length);
+        stops.forEach(([, a, d], i) => {
+          arr[i] = (a ?? d!) + shift; // у начальной остановки нет прибытия
+          dep[i] = (d ?? a!) + shift; // у конечной нет отправления
+        });
+        const trip: Trip = {
+          id: this.trips.length, number, category, carrier, pattern: -1, day, arr, dep,
+          priceClass: priceClass ?? undefined, fareFrom, fareTo,
+        };
+        this.trips.push(trip);
+        const key = stops.map(([s]) => s).join(",");
+        const group = groups.get(key) ?? [];
+        group.push(trip);
+        groups.set(key, group);
+      }
     });
 
     for (const [key, group] of groups) {
@@ -148,6 +174,17 @@ export class Network {
    * (почему так — pipeline/tuturu/fares.py). undefined — данных не хватает.
    */
   fare(trip: Trip, boardPos: number, alightPos: number): Fare | undefined {
+    if (!trip.priceClass) return undefined;
+    const n = this.patterns[trip.pattern]!.stops.length;
+    const key = `${trip.pattern}|${trip.priceClass}|${trip.fareFrom}|${trip.fareTo}`;
+    let cache = this.fareCache.get(key);
+    if (!cache) this.fareCache.set(key, (cache = new Array(n * n)));
+    let value = cache[boardPos * n + alightPos];
+    if (value === undefined) value = cache[boardPos * n + alightPos] = this.computeFare(trip, boardPos, alightPos) ?? null;
+    return value ?? undefined;
+  }
+
+  private computeFare(trip: Trip, boardPos: number, alightPos: number): Fare | undefined {
     const cls = trip.priceClass;
     if (!cls) return undefined;
     const stops = this.patterns[trip.pattern]!.stops;
@@ -178,6 +215,20 @@ export class Network {
       this.stations.find((s) => normalize(s.name).startsWith(wanted))
     );
   }
+}
+
+function runsOn(days: number, bit: number): boolean {
+  return bit >= 0 && bit < 31 && (days & (1 << bit)) !== 0;
+}
+
+/** Сколько дней от a до b (даты YYYY-MM-DD). */
+export function daysBetween(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+}
+
+/** Дата на n дней позже (YYYY-MM-DD). */
+export function addDays(date: string, n: number): string {
+  return new Date(Date.parse(`${date}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 }
 
 function pairKey(cls: string, a: string, b: string): string {

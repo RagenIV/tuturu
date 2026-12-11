@@ -115,13 +115,18 @@ def trip_class(table: FareTable, number: str, type_code: int | None) -> str | No
     return table.class_by_number.get(normalize_number(number)) or CLASS_BY_TYPE.get(type_code or 0)
 
 
-def load_trips(connection: sqlite3.Connection, service_date: str) -> list[tuple[str, int | None, list[str]]]:
-    """Поезда дня: (номер, тип, станции остановок по порядку)."""
-    info = {h: (n, tc) for h, n, tc in connection.execute(
-        "SELECT train_hash, number, type_code FROM trains WHERE service_date = ?", (service_date,))}
-    stops: dict[str, list[str]] = defaultdict(list)
-    for h, code in connection.execute(
-        "SELECT train_hash, station_code FROM stop_times WHERE service_date = ?"
-        " AND (arrival IS NOT NULL OR departure IS NOT NULL) ORDER BY train_hash, seq", (service_date,)):
-        stops[h].append(code)
-    return [(*info[h], s) for h, s in stops.items() if h in info and len(s) >= 2]
+def load_trips(connection: sqlite3.Connection, service_date: str | None = None) -> list[tuple[str, int | None, list[str]]]:
+    """Поезда: (номер, тип, станции остановок по порядку). Без даты — все поезда по их шаблонам (страницам)."""
+    if service_date:
+        rows = connection.execute("SELECT train_hash, service_date, number, type_code FROM trains WHERE service_date = ?",
+                                  (service_date,))
+    else:
+        rows = connection.execute("SELECT train_hash, MAX(service_date), number, type_code FROM trains GROUP BY 1")
+    info = {(h, d): (n, tc) for h, d, n, tc in rows}
+    stops: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for h, d, code in connection.execute(
+        "SELECT train_hash, service_date, station_code FROM stop_times"
+        " WHERE (arrival IS NOT NULL OR departure IS NOT NULL) ORDER BY train_hash, service_date, seq"):
+        if (h, d) in info:
+            stops[(h, d)].append(code)
+    return [(*info[k], s) for k, s in stops.items() if len(s) >= 2]

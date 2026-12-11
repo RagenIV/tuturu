@@ -12,6 +12,7 @@
   - `tuturu/db.py` — схема SQLite
   - `tuturu/crawl.py` — обход сети
   - `tuturu/osm.py`, `tuturu/geo.py` — станции из OpenStreetMap и сопоставление со станциями tutu
+  - `tuturu/runs.py` — рейсы по дням: шаблон со страницы поезда + время из расписаний станций на дату
   - `tuturu/prices.py` — сбор цен из поиска tutu по паре станций, `tuturu/fares.py` — модель цен участков
   - `tuturu/export.py` — выгрузка сети в JSON для сайта
   - `tests/` — тесты на сохранённых ответах tutu
@@ -34,6 +35,12 @@ python -m tuturu station 69510 --date 2026-12-15
 python -m tuturu pilot --date 2026-12-15
 ```
 
+Расписания станций коридора на неделю и рейсы по дням (с изменениями на дату; страницы поездов — только для новых):
+
+```powershell
+python -m tuturu calendar --date 2026-12-15 --days 7 --wait-hours 12
+```
+
 Повторный запуск берёт уже скачанное из кэша `data/cache.sqlite`, в сеть идут только новые запросы.
 
 Цены (после обхода; ~1300 пар для пилота, 7 с между запросами — около 2,5 ч) и проверка модели цен
@@ -50,7 +57,7 @@ python -m tuturu fare-check --date 2026-12-15 --sample 30
 Выгрузить сеть для сайта и поискать маршрут (из папки `web`, после `npm install`):
 
 ```powershell
-cd ..\pipeline; python -m tuturu export --date 2026-12-15; cd ..\web
+cd ..\pipeline; python -m tuturu export --date 2026-12-15 --days 7; cd ..\web
 ```
 
 ```powershell

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
+from collections import Counter
 from datetime import date
 from typing import Callable, Iterable
 
@@ -75,8 +76,16 @@ class Crawler:
             self._error(f"поезд {departure.number} ({departure.train_hash}): {error}")
             return None
         self.pages[departure.train_hash] = page
-        storage.save_train(self.db, page, departure, self.date_key, times)
+        storage.save_train(self.db, page, departure, storage.run_start(times), times)
         return page
+
+    def ensure_template(self, departure: StationDeparture, station_code: str) -> str:
+        """Страница поезда нужна один раз — как шаблон остановок (время по дням берём из API станций, runs.py)."""
+        if departure.type_code in EXCLUDED_TYPES:
+            return "skipped"
+        if departure.train_hash in self.pages or storage.has_train(self.db, departure.train_hash):
+            return "known"
+        return "fetched" if self.train(departure, station_code) else "failed"
 
     def station_with_trains(self, code: str) -> None:
         timetable = self.station(code)
@@ -119,3 +128,19 @@ def crawl_corridor(crawler: Crawler, anchors: Iterable[str]) -> set[str]:
     for code in todo:
         crawler.station_with_trains(code)
     return corridor
+
+
+def crawl_day(crawler: Crawler, stations: Iterable[str]) -> Counter:
+    """Расписания станций на день crawler.service_date и шаблоны новых поездов, которые в них встретились."""
+    outcome: Counter = Counter()
+    for code in stations:
+        timetable = crawler.station(code)
+        if not timetable:
+            continue
+        for departure in timetable.departures:
+            outcome[crawler.ensure_template(departure, timetable.code)] += 1
+        crawler.log(
+            f"  {crawler.date_key} {timetable.name} ({code}): отправлений {len(timetable.departures)}; "
+            f"{dict(outcome)}; запросов в сеть {crawler.fetcher.stats['network']}"
+        )
+    return outcome

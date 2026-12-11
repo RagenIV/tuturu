@@ -5,14 +5,15 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import db as storage
-from .crawl import STATION_API, Crawler, crawl_corridor
+from .crawl import STATION_API, Crawler, crawl_corridor, crawl_day
 from .fetch import BlockedError, Fetcher
 from .parse import parse_station_api
 from .fares import load_fares, load_trips, trip_class
+from .runs import build_runs
 from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs
 
 RETRY_PAUSE = 30 * 60  # секунд ожидания, если tutu показал капчу
@@ -32,7 +33,7 @@ PILOT_ANCHORS = {
 
 def _fetcher(args: argparse.Namespace) -> Fetcher:
     DATA_DIR.mkdir(exist_ok=True)
-    return Fetcher(args.cache, min_interval=args.interval)
+    return Fetcher(args.cache, min_interval=args.interval, shared_interval=True)
 
 
 def cmd_station(args: argparse.Namespace) -> None:
@@ -72,6 +73,42 @@ def cmd_pilot(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_calendar(args: argparse.Namespace) -> None:
+    """Расписания станций коридора на несколько дней подряд: из них — в какие дни идёт каждый рейс."""
+    fetcher = _fetcher(args)
+    connection = storage.connect(args.db)
+    stations = [code for (code,) in connection.execute(
+        "SELECT code FROM stations WHERE timetable_fetched ORDER BY code")]
+    days = [args.date + timedelta(days=i) for i in range(args.days)]
+    print(f"Календарь: {days[0]} — {days[-1]}, станций {len(stations)}")
+    deadline = time.monotonic() + args.wait_hours * 3600
+    for day in days:
+        while True:
+            # Повтор дня после капчи начинается заново, но всё скачанное берётся из кэша.
+            crawler = Crawler(fetcher, connection, day, log=lambda m: print(m, flush=True))
+            try:
+                outcome = crawl_day(crawler, stations)
+                break
+            except BlockedError as error:
+                if time.monotonic() + RETRY_PAUSE > deadline:
+                    print(f"Остановлено: {error}. Скачанное сохранено в кэше — повторите запуск позже.")
+                    sys.exit(2)
+                print(f"{datetime.now():%H:%M} {error}. Пауза {RETRY_PAUSE // 60} мин, потом продолжу.", flush=True)
+                time.sleep(RETRY_PAUSE)
+        print(f"{day}: {dict(outcome)}, ошибок {len(crawler.errors)}; "
+              f"запросов в сеть {fetcher.stats['network']}, из кэша {fetcher.stats['cache']}", flush=True)
+    stats = build_runs(connection, days[0], days[-1])
+    print(f"Рейсы: {stats}")
+    runs = connection.execute("SELECT service_date, COUNT(*) FROM runs GROUP BY 1 ORDER BY 1").fetchall()
+    print("Рейсов по дням:", ", ".join(f"{d} {n}" for d, n in runs))
+
+
+def cmd_runs(args: argparse.Namespace) -> None:
+    """Пересобрать рейсы по уже скачанным расписаниям станций (без запросов в сеть)."""
+    connection = storage.connect(args.db)
+    print(build_runs(connection, args.date, args.date + timedelta(days=args.days - 1)))
+
+
 def cmd_prices(args: argparse.Namespace) -> None:
     """Собрать цены: от опорных станций до всех станций их поездов и/или заданные пары."""
     fetcher = _fetcher(args)
@@ -80,7 +117,7 @@ def cmd_prices(args: argparse.Namespace) -> None:
     pairs = reference_pairs(connection, day, args.refs) if args.refs else []
     if args.ends:
         # От концов каждого поезда до его остановок — по ним модель считает цену любого участка (fares.py).
-        trips = load_trips(connection, day)
+        trips = load_trips(connection)
         table = load_fares(connection, day)
         wanted = end_pairs(trips) + all_stop_pairs(trips, lambda n, tc: trip_class(table, n, tc))
         known = {frozenset(p) for p in pairs}
@@ -119,7 +156,7 @@ def cmd_fare_check(args: argparse.Namespace) -> None:
     table = load_fares(connection, day)
     rng = random.Random(args.seed)
     legs = []
-    for number, type_code, stops in load_trips(connection, day):
+    for number, type_code, stops in load_trips(connection):
         cls = trip_class(table, number, type_code)
         if cls is None or len(stops) < 4:
             continue
@@ -249,7 +286,8 @@ def cmd_export(args: argparse.Namespace) -> None:
     """Сеть в JSON для сайта."""
     from .export import export_network
 
-    summary = export_network(storage.connect(args.db), args.date.isoformat(), args.out)
+    fare_date = args.fare_date.isoformat() if args.fare_date else None
+    summary = export_network(storage.connect(args.db), args.date.isoformat(), args.days, args.out, fare_date)
     print(f"Выгружено в {args.out}: {summary}")
 
 
@@ -272,6 +310,18 @@ def main(argv: list[str] | None = None) -> None:
                        help="сколько часов ждать снятия капчи, проверяя раз в 30 минут")
     pilot.set_defaults(func=cmd_pilot)
 
+    calendar = commands.add_parser("calendar", help="расписания коридора на несколько дней (календари рейсов)")
+    calendar.add_argument("--date", type=date.fromisoformat, required=True, help="первый день")
+    calendar.add_argument("--days", type=int, default=7)
+    calendar.add_argument("--wait-hours", type=float, default=0,
+                          help="сколько часов ждать снятия капчи (по 30 мин), прежде чем сдаться")
+    calendar.set_defaults(func=cmd_calendar)
+
+    runs_cmd = commands.add_parser("runs", help="пересобрать рейсы по скачанным расписаниям станций")
+    runs_cmd.add_argument("--date", type=date.fromisoformat, required=True, help="первый день")
+    runs_cmd.add_argument("--days", type=int, default=7)
+    runs_cmd.set_defaults(func=cmd_runs)
+
     osm_cmd = commands.add_parser("osm-stations", help="станции из выгрузок OSM (.osm.pbf)")
     osm_cmd.add_argument("pbf", type=Path, nargs="+")
     osm_cmd.add_argument("--out", type=Path, default=DATA_DIR / "osm_stations.json")
@@ -282,7 +332,9 @@ def main(argv: list[str] | None = None) -> None:
     geocode.set_defaults(func=cmd_geocode)
 
     export = commands.add_parser("export", help="сеть в JSON для сайта")
-    export.add_argument("--date", type=date.fromisoformat, required=True)
+    export.add_argument("--date", type=date.fromisoformat, required=True, help="первый день расписания")
+    export.add_argument("--days", type=int, default=7, help="сколько дней (рейсы собирает calendar или runs)")
+    export.add_argument("--fare-date", type=date.fromisoformat, help="дата, на которую собраны цены (по умолчанию --date)")
     export.add_argument("--out", type=Path,
                         default=DATA_DIR.parent / "web" / "public" / "data" / "network.json")
     export.set_defaults(func=cmd_export)

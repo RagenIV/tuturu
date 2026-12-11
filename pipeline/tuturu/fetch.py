@@ -48,6 +48,7 @@ class Fetcher:
         opener: Callable | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        shared_interval: bool = False,
     ) -> None:
         self.db = sqlite3.connect(str(cache_path))
         self.db.execute(
@@ -67,6 +68,8 @@ class Fetcher:
         ).open
         self.sleep = sleep
         self.clock = clock
+        # Интервал общий для всех процессов с этим кэшем: два обхода сразу не удваивают нагрузку на tutu.
+        self.shared_interval = shared_interval
         self._last_request: float | None = None
         self.stats = {"network": 0, "cache": 0, "retries": 0}
 
@@ -101,10 +104,15 @@ class Fetcher:
         return text
 
     def _wait_turn(self) -> None:
+        wait = 0.0
         if self._last_request is not None:
             wait = self._last_request + self.min_interval - self.clock()
-            if wait > 0:
-                self.sleep(wait)
+        if self.shared_interval:
+            last = self.db.execute("SELECT MAX(fetched_at) FROM responses").fetchone()[0]
+            if last is not None:
+                wait = max(wait, last + self.min_interval - time.time())
+        if wait > 0:
+            self.sleep(min(wait, self.min_interval))
         self._last_request = self.clock()
 
     def _fetch_network(self, url: str, method: str) -> str:

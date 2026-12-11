@@ -229,3 +229,43 @@ describe("format", () => {
     expect(() => parseClock("утро")).toThrow();
   });
 });
+
+describe("Календарь рейсов", () => {
+  // Календарь с 14.12: бит 0 — 14-е, 1 — 15-е, 2 — 16-е.
+  const raw = (trips: RawNetwork["trips"]): RawNetwork => ({
+    version: 3,
+    meta: { firstDate: "2026-12-15", lastDate: "2026-12-16", calendarStart: "2026-12-14", categories: {} as never, attribution: [] },
+    stations: ["A", "B", "C", "D", "E"].map((n, i) => [n, n, 57 + i / 100, 34, 0]),
+    trips,
+    footpaths: [],
+  });
+  const data = raw([
+    // A → B каждый день в 22:00–23:00
+    ["6001", "electric", "", [[A, null, t(22)], [B, t(23), null]], null, undefined, undefined, 0b111],
+    // B → C только 16-го утром
+    ["6003", "electric", "", [[B, null, t(6)], [C, t(7), null]], null, undefined, undefined, 0b100],
+    // Ночной A → D 14-го: 23:30 – 00:40 следующего дня
+    ["6005", "electric", "", [[A, null, t(23, 30)], [D, t(24, 40), null]], null, undefined, undefined, 0b001],
+  ]);
+
+  it("поездка с ночёвкой: пересадка на поезд следующего дня", () => {
+    const [j] = searchWindow(new Network(data, "2026-12-15"), [A], [C], t(21), 120);
+    expect(j!.legs.map((l) => (l.kind === "train" ? l.trip.number : "walk"))).toEqual(["6001", "6003"]);
+    expect(clock(j!.arrival)).toBe("07:00 (+1 д)");
+    expect((j!.legs[1] as { trip: { day: number } }).trip.day).toBe(1);
+  });
+
+  it("поезд не ходит в дни без бита календаря", () => {
+    // 16-го ночёвки нет: 17-го расписания нет вовсе, 6003 17-го не идёт.
+    expect(searchWindow(new Network(data, "2026-12-16"), [A], [C], t(21), 120)).toEqual([]);
+    expect(searchWindow(new Network(data, "2026-12-15"), [B], [C], t(5), 120)).toEqual([]);
+    expect(searchWindow(new Network(data, "2026-12-16"), [B], [C], t(5), 120)).toHaveLength(1);
+  });
+
+  it("рейс накануне, идущий после полуночи, виден в день поиска", () => {
+    const net = new Network(data, "2026-12-15");
+    const night = net.trips.find((trip) => trip.number === "6005")!;
+    expect(night.day).toBe(-1);
+    expect([night.dep[0], night.arr[1]]).toEqual([t(23, 30) - 1440, t(0, 40)]);
+  });
+});
