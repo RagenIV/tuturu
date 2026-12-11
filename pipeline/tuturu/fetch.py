@@ -1,0 +1,142 @@
+"""Вежливый HTTP-клиент: кэш ответов в SQLite, ограничение частоты, повторы при сбоях."""
+
+from __future__ import annotations
+
+import gzip
+import http.cookiejar
+import sqlite3
+import time
+import urllib.error
+import urllib.request
+import zlib
+from pathlib import Path
+from typing import Callable
+
+USER_AGENT = "tuturu-crawler/0.1 (personal non-commercial research)"
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+
+class FetchError(Exception):
+    """Запрос не удался и повторять его бессмысленно (или кончились попытки)."""
+
+
+class BlockedError(FetchError):
+    """Сайт перенаправил на капчу: нас сочли ботом. Обход нужно остановить и продолжить позже."""
+
+
+class _StopAtCaptcha(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if "/captcha/" in newurl:
+            raise BlockedError(f"tutu показал капчу на {req.full_url}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class Fetcher:
+    """Загружает страницы не чаще одного раза в `min_interval` секунд и кэширует их.
+
+    Кэш хранит текст ответа (после `trim`, если он задан) в сжатом виде, поэтому
+    повторный запуск обхода не ходит в сеть за уже полученными страницами.
+    """
+
+    def __init__(
+        self,
+        cache_path: str | Path,
+        min_interval: float = 5.0,
+        max_retries: int = 4,
+        timeout: float = 30.0,
+        opener: Callable | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.db = sqlite3.connect(str(cache_path))
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS responses ("
+            " key TEXT PRIMARY KEY, method TEXT, url TEXT,"
+            " fetched_at REAL, body BLOB)"
+        )
+        self.db.commit()
+        self.min_interval = min_interval
+        self.max_retries = max_retries
+        self.timeout = timeout
+        # tutu иногда отвечает 307 с установкой cookie и ждёт её в повторном запросе.
+        # Капчу не обходим: при переадресации на неё сразу останавливаемся.
+        self.opener = opener or urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+            _StopAtCaptcha(),
+        ).open
+        self.sleep = sleep
+        self.clock = clock
+        self._last_request: float | None = None
+        self.stats = {"network": 0, "cache": 0, "retries": 0}
+
+    def close(self) -> None:
+        self.db.close()
+
+    def fetch(
+        self,
+        url: str,
+        method: str = "GET",
+        max_age: float | None = None,
+        trim: Callable[[str], str] | None = None,
+    ) -> str:
+        """Вернуть текст ответа: из кэша, если он свежее `max_age` секунд, иначе из сети."""
+        key = f"{method} {url}"
+        row = self.db.execute(
+            "SELECT fetched_at, body FROM responses WHERE key = ?", (key,)
+        ).fetchone()
+        if row and (max_age is None or time.time() - row[0] < max_age):
+            self.stats["cache"] += 1
+            return zlib.decompress(row[1]).decode("utf-8")
+
+        text = self._fetch_network(url, method)
+        if trim:
+            text = trim(text)
+        self.db.execute(
+            "INSERT OR REPLACE INTO responses (key, method, url, fetched_at, body)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (key, method, url, time.time(), zlib.compress(text.encode("utf-8"), 9)),
+        )
+        self.db.commit()
+        return text
+
+    def _wait_turn(self) -> None:
+        if self._last_request is not None:
+            wait = self._last_request + self.min_interval - self.clock()
+            if wait > 0:
+                self.sleep(wait)
+        self._last_request = self.clock()
+
+    def _fetch_network(self, url: str, method: str) -> str:
+        backoff = 5.0
+        for attempt in range(self.max_retries + 1):
+            self._wait_turn()
+            request = urllib.request.Request(
+                url,
+                method=method,
+                data=b"" if method == "POST" else None,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept-Encoding": "gzip",
+                    "Accept": "application/json, text/html;q=0.9",
+                },
+            )
+            try:
+                with self.opener(request, timeout=self.timeout) as response:
+                    raw = response.read()
+                    if response.headers.get("Content-Encoding") == "gzip":
+                        raw = gzip.decompress(raw)
+                    self.stats["network"] += 1
+                    return raw.decode("utf-8")
+            except urllib.error.HTTPError as error:
+                if error.code not in RETRY_STATUSES or attempt == self.max_retries:
+                    raise FetchError(f"HTTP {error.code}: {url}") from error
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                wait = float(retry_after) if retry_after and retry_after.isdigit() else backoff
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                if attempt == self.max_retries:
+                    raise FetchError(f"{error}: {url}") from error
+                wait = backoff
+            self.stats["retries"] += 1
+            self.sleep(wait)
+            backoff *= 2
+        raise AssertionError("unreachable")
