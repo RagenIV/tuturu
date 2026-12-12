@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>tuturu — маршруты на электричках</title>
+    <script type="module" crossorigin src="./assets/main-vWzY8bhG.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/style-Bzyw5r9N.js">
+    <link rel="stylesheet" crossorigin href="./assets/style-CZ5Oyp44.css">
+    <link rel="stylesheet" crossorigin href="./assets/main-Do8bDHir.css">
+  </head>
+  <body>
+    <aside class="panel">
+      <header class="brand">
+        <h1>tuturu</h1>
+        <p>Маршруты только на электричках и Ласточках</p>
+      </header>
+
+      <form id="search" class="search" autocomplete="off">
+        <div class="stations">
+          <label>Откуда
+            <input name="from" list="station-names" placeholder="Станция отправления" required />
+          </label>
+          <button type="button" id="swap" class="swap" title="Поменять местами" aria-label="Поменять местами">⇅</button>
+          <label>Куда
+            <input name="to" list="station-names" placeholder="Станция назначения" required />
+          </label>
+        </div>
+        <datalist id="station-names"></datalist>
+
+        <div class="mode" role="radiogroup" aria-label="Когда ехать">
+          <label><input type="radio" name="mode" value="date" checked /><span>В определённый день</span></label>
+          <label><input type="radio" name="mode" value="plan" /><span>Подобрать, когда ехать</span></label>
+        </div>
+
+        <div class="row when-date">
+          <label>Дата
+            <input name="date" type="date" required />
+          </label>
+          <label>Отправление с
+            <input name="time" type="time" value="06:00" required />
+          </label>
+          <label>Окно
+            <select name="window">
+              <option value="3">3 ч</option>
+              <option value="6" selected>6 ч</option>
+              <option value="12">12 ч</option>
+              <option value="24">сутки</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="row when-plan" hidden>
+          <label>Дни
+            <select name="days">
+              <option value="any" selected>любые</option>
+              <option value="weekdays">будни</option>
+              <option value="weekends">выходные</option>
+            </select>
+          </label>
+          <label>Выезд не раньше
+            <input name="planFrom" type="time" value="05:00" />
+          </label>
+          <label>и не позже
+            <input name="planTo" type="time" value="23:59" />
+          </label>
+        </div>
+        <p class="note when-plan" hidden>Ищу по всем дням, на которые есть расписание, и выбираю лучшее время: меньше в пути, дешевле, с меньшим числом пересадок.</p>
+
+        <details class="more">
+          <summary>Пересадки и стоимость</summary>
+          <label class="check">
+            <input name="privileged" type="checkbox" checked />
+            Льготник: бесплатно во всех категориях
+          </label>
+          <fieldset class="discounts" disabled>
+            <legend>Скидка по категориям, %</legend>
+            <label>Электричка <input name="d_electric" type="number" min="0" max="100" value="100" /></label>
+            <label>Электричка с местом <input name="d_electric_seat" type="number" min="0" max="100" value="100" /></label>
+            <label>Ласточка <input name="d_swallow" type="number" min="0" max="100" value="100" /></label>
+            <label>Ласточка с местом <input name="d_swallow_seat" type="number" min="0" max="100" value="100" /></label>
+          </fieldset>
+          <label>Готов доплатить за час экономии, ₽ <span class="hint">необязательно</span>
+            <input name="rubPerHour" type="number" min="0" step="50" placeholder="300" />
+          </label>
+          <div class="limits">
+            <div class="limit">
+              <label class="check">
+                <input name="unlimitedTransfers" type="checkbox" checked />
+                Пересадок сколько угодно
+              </label>
+              <label class="sub">Не больше
+                <input name="maxTransfers" type="number" min="0" max="20" value="2" disabled />
+              </label>
+            </div>
+            <div class="limit">
+              <label class="check" title="5 мин на той же станции, между разными станциями — плюс время пешком">
+                <input name="autoBuffer" type="checkbox" checked />
+                <span>Запас на пересадку — авто <span class="hint">5 мин, между станциями плюс путь пешком</span></span>
+              </label>
+              <label class="sub" title="Между разными станциями прибавится время пешком">Запас, мин
+                <input name="buffer" type="number" min="0" max="60" value="5" disabled />
+              </label>
+            </div>
+          </div>
+          <p class="note">Цены — по данным tutu на дату расписания. «≈» — рассчитано по ценам соседних участков, может отличаться на одну зону. Билет — на каждый поезд отдельно.</p>
+        </details>
+
+        <button type="submit" class="go">Найти маршрут</button>
+      </form>
+
+      <section id="results" class="results" aria-live="polite"></section>
+
+      <footer class="credits" id="credits"></footer>
+    </aside>
+
+    <main class="map-wrap">
+      <div id="map"></div>
+      <div id="legend" class="legend"></div>
+    </main>
+
+  </body>
+</html>
