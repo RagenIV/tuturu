@@ -15,6 +15,7 @@ from typing import Callable
 
 USER_AGENT = "tuturu-crawler/0.1 (personal non-commercial research)"
 RETRY_STATUSES = {429, 500, 502, 503, 504}
+OUTAGE_PAUSE = 300.0  # пока нет связи, пробуем раз в 5 минут
 
 
 class FetchError(Exception):
@@ -49,6 +50,7 @@ class Fetcher:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         shared_interval: bool = False,
+        patience: float = 0.0,
     ) -> None:
         self.db = sqlite3.connect(str(cache_path))
         self.db.execute(
@@ -70,6 +72,8 @@ class Fetcher:
         self.clock = clock
         # Интервал общий для всех процессов с этим кэшем: два обхода сразу не удваивают нагрузку на tutu.
         self.shared_interval = shared_interval
+        # Сколько секунд ждать возвращения связи, когда быстрые повторы кончились (для долгих фоновых обходов).
+        self.patience = patience
         self._last_request: float | None = None
         self.stats = {"network": 0, "cache": 0, "retries": 0}
 
@@ -124,7 +128,9 @@ class Fetcher:
 
     def _fetch_network(self, url: str, method: str) -> str:
         backoff = 5.0
-        for attempt in range(self.max_retries + 1):
+        attempt = 0
+        outage_started: float | None = None
+        while True:
             self._wait_turn()
             request = urllib.request.Request(
                 url,
@@ -144,15 +150,19 @@ class Fetcher:
                     self.stats["network"] += 1
                     return raw.decode("utf-8")
             except urllib.error.HTTPError as error:
-                if error.code not in RETRY_STATUSES or attempt == self.max_retries:
+                if error.code not in RETRY_STATUSES or attempt >= self.max_retries:
                     raise FetchError(f"HTTP {error.code}: {url}") from error
                 retry_after = error.headers.get("Retry-After") if error.headers else None
                 wait = float(retry_after) if retry_after and retry_after.isdigit() else backoff
             except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as error:
-                if attempt == self.max_retries:
-                    raise FetchError(f"{error}: {url}") from error
                 wait = backoff
+                if attempt >= self.max_retries:
+                    if outage_started is None:
+                        outage_started = self.clock()
+                    if self.clock() + OUTAGE_PAUSE > outage_started + self.patience:
+                        raise FetchError(f"{error}: {url}") from error
+                    wait = OUTAGE_PAUSE
             self.stats["retries"] += 1
             self.sleep(wait)
+            attempt += 1
             backoff *= 2
-        raise AssertionError("unreachable")

@@ -1,10 +1,11 @@
+import http.client
 import io
 import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
 
-from tuturu.fetch import FetchError, Fetcher
+from tuturu.fetch import OUTAGE_PAUSE, FetchError, Fetcher
 
 
 class FakeResponse(io.BytesIO):
@@ -87,6 +88,29 @@ class FetcherTest(unittest.TestCase):
         fetcher = self.make(network)
         self.assertEqual(fetcher.fetch("http://x/a"), "ок")
         self.assertEqual(fetcher.stats["retries"], 1)
+
+    def test_without_patience_gives_up_after_retries(self):
+        network = FakeNetwork(*[ConnectionError("нет сети")] * 5)
+        with self.assertRaises(FetchError):
+            self.make(network).fetch("http://x/a")
+        self.assertEqual(len(network.requests), 5)
+
+    def test_patience_waits_for_connection(self):
+        broken = http.client.IncompleteRead(b"x", 10)
+        network = FakeNetwork(*[broken] * 8, "ок")
+        fetcher = self.make(network, patience=3600)
+        self.assertEqual(fetcher.fetch("http://x/a"), "ок")
+        self.assertEqual(self.clock.sleeps.count(OUTAGE_PAUSE), 4)
+
+    def test_patience_is_limited_and_not_for_http_errors(self):
+        fetcher = self.make(FakeNetwork(*[ConnectionError("нет сети")] * 50), patience=3600)
+        with self.assertRaises(FetchError):
+            fetcher.fetch("http://x/a")
+        self.assertLess(self.clock.now, 2 * 3600)
+        network = FakeNetwork(*[http_error(503)] * 5)
+        with self.assertRaises(FetchError):
+            self.make(network, patience=3600).fetch("http://x/a")
+        self.assertEqual(len(network.requests), 5)
 
     def test_404_is_not_retried(self):
         network = FakeNetwork(http_error(404))

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import db as storage
 from .crawl import STATION_API, Crawler, crawl_corridor, crawl_day
-from .fetch import BlockedError, Fetcher
+from .fetch import BlockedError, FetchError, Fetcher
 from .parse import parse_station_api
 from .fares import load_fares, load_trips, trip_class
 from .node import NodeCrawl, directory, patiently
@@ -20,6 +20,7 @@ from .weekly import WeeklyCrawl
 from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs, week_pairs
 
 RETRY_PAUSE = 30 * 60  # секунд ожидания, если tutu показал капчу
+MAX_FAILED_IN_ROW = 3
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 
 # Пилотный коридор Москва — Тверь — Бологое — Санкт-Петербург (коды станций tutu).
@@ -36,7 +37,9 @@ PILOT_ANCHORS = {
 
 def _fetcher(args: argparse.Namespace) -> Fetcher:
     DATA_DIR.mkdir(exist_ok=True)
-    return Fetcher(args.cache, min_interval=args.interval, shared_interval=True)
+    # Долгие обходы (--wait-hours) переживают и обрыв связи: ждут её до часа на каждой странице.
+    patience = 3600 if getattr(args, "wait_hours", 0) else 0
+    return Fetcher(args.cache, min_interval=args.interval, shared_interval=True, patience=patience)
 
 
 def cmd_station(args: argparse.Namespace) -> None:
@@ -199,6 +202,8 @@ def cmd_prices(args: argparse.Namespace) -> None:
     print(f"Цены на {day}: пар {len(pairs)}")
     deadline = time.monotonic() + args.wait_hours * 3600
     done = 0
+    failed: list[str] = []
+    failed_in_row = 0
     while done < len(pairs):
         a, b = pairs[done]
         try:
@@ -210,10 +215,23 @@ def cmd_prices(args: argparse.Namespace) -> None:
             print(f"{datetime.now():%H:%M} {error}. Пауза {RETRY_PAUSE // 60} мин, потом продолжу.", flush=True)
             time.sleep(RETRY_PAUSE)
             continue
+        except FetchError as error:
+            # Одна битая страница не должна останавливать сбор; несколько подряд — связи нет.
+            failed.append(f"{a}→{b}")
+            failed_in_row += 1
+            print(f"  не загрузилось {a}→{b}: {error}", flush=True)
+            if failed_in_row == MAX_FAILED_IN_ROW:
+                print(f"Остановлено: {failed_in_row} ошибок подряд. Готово {done} из {len(pairs)} — повторите запуск позже.")
+                sys.exit(2)
+            done += 1
+            continue
+        failed_in_row = 0
         done += 1
         if found == 0 or done % 20 == 0:
             print(f"  {done}/{len(pairs)} {a}→{b}: поездов {found}; запросов в сеть {fetcher.stats['network']}", flush=True)
     print(f"Готово: пар {len(pairs)}, запросов в сеть {fetcher.stats['network']}, из кэша {fetcher.stats['cache']}")
+    if failed:
+        print(f"Не загрузилось пар {len(failed)} (повторите запуск): {', '.join(failed)}")
 
 
 def cmd_fare_check(args: argparse.Namespace) -> None:
