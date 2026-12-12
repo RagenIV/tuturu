@@ -4,9 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>tuturu — маршруты на электричках</title>
-    <script type="module" crossorigin src="./assets/main-vWzY8bhG.js"></script>
-    <link rel="modulepreload" crossorigin href="./assets/style-Bzyw5r9N.js">
-    <link rel="stylesheet" crossorigin href="./assets/style-CZ5Oyp44.css">
+    <script type="module" crossorigin src="./assets/main-BH9641Cw.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/style-CnHsEt3R.js">
+    <link rel="stylesheet" crossorigin href="./assets/style-D53gM7mq.css">
     <link rel="stylesheet" crossorigin href="./assets/main-Do8bDHir.css">
   </head>
   <body>
@@ -17,6 +17,14 @@
       </header>
 
       <form id="search" class="search" autocomplete="off">
+        <fieldset class="kinds">
+          <legend>На каких поездах ехать</legend>
+          <label class="check"><input name="use_electric" type="checkbox" checked /> Электричка</label>
+          <label class="check"><input name="use_electric_seat" type="checkbox" checked /> Электричка с местом</label>
+          <label class="check"><input name="use_swallow" type="checkbox" checked /> Ласточка</label>
+          <label class="check"><input name="use_swallow_seat" type="checkbox" checked /> Ласточка с местом</label>
+        </fieldset>
+
         <div class="stations">
           <label>Откуда
             <input name="from" list="station-names" placeholder="Станция отправления" required />
