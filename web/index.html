@@ -13,6 +13,14 @@
       </header>
 
       <form id="search" class="search" autocomplete="off">
+        <fieldset class="kinds">
+          <legend>На каких поездах ехать</legend>
+          <label class="check"><input name="use_electric" type="checkbox" checked /> Электричка</label>
+          <label class="check"><input name="use_electric_seat" type="checkbox" checked /> Электричка с местом</label>
+          <label class="check"><input name="use_swallow" type="checkbox" checked /> Ласточка</label>
+          <label class="check"><input name="use_swallow_seat" type="checkbox" checked /> Ласточка с местом</label>
+        </fieldset>
+
         <div class="stations">
           <label>Откуда
             <input name="from" list="station-names" placeholder="Станция отправления" required />

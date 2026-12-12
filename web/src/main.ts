@@ -32,10 +32,16 @@ async function main(): Promise<void> {
   const firstDate = weekly ? today : net.date;
   const lastDate = weekly ? FAR_FUTURE : raw.meta.lastDate ?? net.date;
   // Сеть на каждый день поиска строим один раз: рейсы этого дня, накануне и двух следующих.
-  const byDate = new Map<string, Network>([[net.date, net]]);
-  const networkFor = (date: string): Network => {
+  // Снятые виды поездов в неё не попадают; сменился набор — сети строим заново. Карта остаётся полной.
+  const byDate = new Map<string, Network>();
+  let builtFor = "";
+  const networkFor = (date: string, kinds: Category[]): Network => {
+    if (kinds.join() !== builtFor) {
+      byDate.clear();
+      builtFor = kinds.join();
+    }
     let n = byDate.get(date);
-    if (!n) byDate.set(date, (n = new Network(raw, date)));
+    if (!n) byDate.set(date, (n = new Network(raw, date, new Set(kinds))));
     return n;
   };
   results.innerHTML = "";
@@ -139,15 +145,17 @@ async function main(): Promise<void> {
     if (!from.stations.length || !to.stations.length) return showMessage("Станции отправления и назначения совпадают.");
     saveSettings();
     const seq = ++searchSeq;
+    const kinds = readKinds();
+    if (!kinds.length) return showMessage("Не выбран ни один вид поездов. Отметьте хотя бы один в начале формы.");
     if (planMode()) {
-      void plan(from, to, seq);
+      void plan(from, to, kinds, seq);
       return;
     }
     const date = dateField.value;
     if (!date || (!weekly && (date < firstDate || date > lastDate))) {
       return showMessage(`Расписание есть на ${period}. Выберите дату из этих дней.`);
     }
-    const dayNet = networkFor(date);
+    const dayNet = networkFor(date, kinds);
     const profile = readProfile();
     const started = performance.now();
     const journeys = searchWindow(dayNet, from.stations, to.stations, parseClock(field<HTMLInputElement>("time").value),
@@ -157,12 +165,12 @@ async function main(): Promise<void> {
     renderResults(mapView, journeys.map((journey) => ({ date, net: dayNet, journey })), {
       head, profile, rate: readRate(), showDates: false,
       empty: "В этом окне на электричках не доехать. Попробуйте окно побольше, другое время или больше пересадок." +
-        (date === lastDate ? ` Расписание собрано по ${dayText(lastDate)}, поэтому поездки, которые идут дальше, не находятся.` : ""),
+        (date === lastDate ? ` Расписание собрано по ${dayText(lastDate)}, поэтому поездки, которые идут дальше, не находятся.` : "") + excludedNote(kinds),
     });
   }
 
   /** Без даты и часа: перебираем подходящие дни и выбираем, когда ехать. */
-  async function plan(from: Place, to: Place, seq: number): Promise<void> {
+  async function plan(from: Place, to: Place, kinds: Category[], seq: number): Promise<void> {
     const filter = field<HTMLSelectElement>("days").value as DayFilter;
     // Подбираем на ближайшую неделю: дальше расписание повторяется.
     const dates = planDates(firstDate, weekly ? addDays(firstDate, 6) : lastDate, filter);
@@ -180,7 +188,7 @@ async function main(): Promise<void> {
       status.textContent = `Перебираю дни: ${dayText(date)} (${i + 1} из ${dates.length})…`;
       await new Promise((resolve) => setTimeout(resolve, 0)); // дать странице отрисоваться
       if (seq !== searchSeq) return;
-      const dayNet = networkFor(date);
+      const dayNet = networkFor(date, kinds);
       found.push(...planDay(dayNet, { from: from.stations, to: to.stations, departFrom, departTo }, searchOptions(dayNet, profile)));
       bar.style.width = `${((i + 1) / dates.length) * 100}%`;
     }
@@ -190,8 +198,14 @@ async function main(): Promise<void> {
       `вариантов ${found.length} · ${((performance.now() - started) / 1000).toFixed(1)} с`;
     renderResults(mapView, found, {
       head, profile, rate: readRate(), showDates: true, perDay: dates.length > 1,
-      empty: "Ни в один из этих дней на электричках не доехать. Попробуйте расширить время выезда или разрешить больше пересадок.",
+      empty: "Ни в один из этих дней на электричках не доехать. Попробуйте расширить время выезда или разрешить больше пересадок." + excludedNote(kinds),
     });
+  }
+
+  /** Подсказка к пустой выдаче: возможно, мешает снятая галочка. */
+  function excludedNote(kinds: Category[]): string {
+    const off = CATEGORIES.filter((c) => !kinds.includes(c)).map((c) => `«${raw.meta.categories[c]}»`);
+    return off.length ? ` Не рассматриваются: ${off.join(", ")} — можно вернуть их в начале формы.` : "";
   }
 
   function searchOptions(dayNet: Network, profile: Profile): SearchOptions {
@@ -207,6 +221,11 @@ async function main(): Promise<void> {
 
 function readRate(): number {
   return Number(field<HTMLInputElement>("rubPerHour").value) || DEFAULT_RUB_PER_HOUR;
+}
+
+/** Виды поездов, которые можно использовать. */
+function readKinds(): Category[] {
+  return CATEGORIES.filter((c) => field<HTMLInputElement>(`use_${c}`).checked);
 }
 
 function planMode(): boolean {
@@ -473,7 +492,7 @@ function syncLimits(): void {
   if (auto) field<HTMLInputElement>("buffer").value = String(DEFAULT_TRANSFER_MINUTES);
 }
 
-const SAVED = ["mode", "from", "to", "time", "window", "days", "planFrom", "planTo", "unlimitedTransfers", "maxTransfers", "autoBuffer", "buffer", "privileged", "rubPerHour", ...CATEGORIES.map((c) => `d_${c}`)];
+const SAVED = ["mode", "from", "to", "time", "window", "days", "planFrom", "planTo", "unlimitedTransfers", "maxTransfers", "autoBuffer", "buffer", "privileged", "rubPerHour", ...CATEGORIES.flatMap((c) => [`d_${c}`, `use_${c}`])];
 
 function saveSettings(): void {
   const data: Record<string, string | boolean> = {};

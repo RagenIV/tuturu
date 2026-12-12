@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { clock, duration, parseClock } from "../src/engine/format";
-import { Network, type RawNetwork } from "../src/engine/network";
+import { Network, type Category, type RawNetwork } from "../src/engine/network";
 import { isWeekend, paretoByDuration, planDates } from "../src/engine/planner";
 import { pickBest, searchWindow, type CostFn, type Journey } from "../src/engine/raptor";
 
@@ -286,6 +286,25 @@ describe("Календарь рейсов", () => {
     // Ночной воскресный виден в понедельник как рейс накануне.
     const monday = new Network(week, "2027-06-07");
     expect(monday.trips.find((trip) => trip.number === "7003")?.day).toBe(-1);
+  });
+});
+
+describe("Выбор видов поездов", () => {
+  const base = network([
+    ["1", "swallow_seat", "", [[A, null, t(8)], [C, t(9), null]]],
+    ["2", "electric", "", [[A, null, t(8)], [B, t(9), null]]],
+    ["3", "electric", "", [[B, null, t(9, 10)], [C, t(10), null]]],
+  ]);
+  const numbers = (kinds?: Category[]) =>
+    searchWindow(new Network(base.raw, base.date, kinds && new Set(kinds)), [A], [C], t(7), 120)
+      .map((j) => j.legs.map((l) => (l.kind === "train" ? l.trip.number : "")).join("+"));
+
+  it("без набора берёт все, снятые виды не использует, пересадки строит из оставшихся", () => {
+    expect(numbers()).toContain("1");
+    expect(numbers(["electric", "electric_seat", "swallow", "swallow_seat"])).toEqual(numbers());
+    expect(numbers(["electric"])).toEqual(["2+3"]);
+    expect(numbers(["swallow_seat"])).toEqual(["1"]);
+    expect(numbers(["swallow"])).toEqual([]);
   });
 });
 

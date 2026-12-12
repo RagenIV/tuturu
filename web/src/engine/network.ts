@@ -114,7 +114,8 @@ export class Network {
    */
   private readonly fareCache = new Map<string, (Fare | null | undefined)[]>();
 
-  constructor(readonly raw: RawNetwork, date?: string) {
+  /** categories — какие виды поездов брать; остальных для поиска как будто нет. По умолчанию все. */
+  constructor(readonly raw: RawNetwork, date?: string, private readonly categories?: ReadonlySet<Category>) {
     this.date = date ?? raw.meta.firstDate ?? raw.meta.serviceDate ?? "";
     this.stations = raw.stations.map(([code, name, lat, lon, approx], id) => ({
       id, code, name, lat, lon, approximate: approx === 1,
@@ -139,6 +140,7 @@ export class Network {
     const weekly = this.raw.meta.repeatWeekly === true;
     const bit = (day: number) => (weekly ? (((dayIndex + day) % 7) + 7) % 7 : dayIndex + day);
     this.raw.trips.forEach(([number, category, carrier, stops, priceClass, fareFrom, fareTo, days]) => {
+      if (this.categories && !this.categories.has(category)) return;
       for (const day of DAY_OFFSETS) {
         if (days === undefined ? day !== 0 : !runsOn(days, bit(day))) continue;
         const shift = day * 1440;

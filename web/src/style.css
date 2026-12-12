@@ -60,6 +60,9 @@ input:disabled { background: #f5f3f0; color: var(--muted); }
 .discounts { border: none; padding: 0; margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; }
 .discounts legend { font-size: 12px; color: var(--muted); padding: 0; margin-bottom: 4px; }
 .discounts:disabled { opacity: 0.55; }
+.kinds { border: none; padding: 0; margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; }
+.kinds legend { font-size: 12px; color: var(--muted); padding: 0; margin-bottom: 4px; }
+.kinds .check { cursor: pointer; }
 .hint { color: #a19b94; }
 .note { margin: 0; font-size: 12px; color: var(--muted); }
 
