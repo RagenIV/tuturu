@@ -26,6 +26,8 @@ export class MapView {
   readonly carrierColors = new Map<string, string>();
   private hidden = new Set<string>();
   private readonly tracks: Tracks;
+  /** Выделенный маршрут. Его могли выбрать до загрузки карты — тогда он рисуется вместе со слоями. */
+  private route: { lines: Feature[]; points: Feature[] } = { lines: [], points: [] };
 
   constructor(container: HTMLElement, private net: Network, private handlers: StationClickHandlers) {
     this.tracks = new Tracks(net.stations, net.patterns.flatMap((p) =>
@@ -135,8 +137,8 @@ export class MapView {
     const map = this.map;
     map.addSource("segments", { type: "geojson", data: { type: "FeatureCollection", features: this.segmentFeatures() } });
     map.addSource("stations", { type: "geojson", data: { type: "FeatureCollection", features: this.stationFeatures() } });
-    map.addSource("route", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
-    map.addSource("route-points", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    map.addSource("route", { type: "geojson", data: { type: "FeatureCollection", features: this.route.lines } });
+    map.addSource("route-points", { type: "geojson", data: { type: "FeatureCollection", features: this.route.points } });
 
     map.addLayer({
       id: "segments", type: "line", source: "segments",
@@ -261,6 +263,7 @@ export class MapView {
         });
       }
     }
+    this.route = { lines: features, points };
     (this.map.getSource("route") as GeoJSONSource | undefined)?.setData({ type: "FeatureCollection", features });
     (this.map.getSource("route-points") as GeoJSONSource | undefined)?.setData({ type: "FeatureCollection", features: points });
     if (journey && features.length) {
