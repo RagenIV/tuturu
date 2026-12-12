@@ -13,9 +13,10 @@ from .crawl import STATION_API, Crawler, crawl_corridor, crawl_day
 from .fetch import BlockedError, Fetcher
 from .parse import parse_station_api
 from .fares import load_fares, load_trips, trip_class
+from .node import NodeCrawl, directory
 from .runs import build_runs
 from .weekly import WeeklyCrawl
-from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs
+from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs, week_pairs
 
 RETRY_PAUSE = 30 * 60  # секунд ожидания, если tutu показал капчу
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
@@ -96,9 +97,8 @@ def cmd_calendar(args: argparse.Namespace) -> None:
                 print(f"{datetime.now():%H:%M} {error}. Пауза {RETRY_PAUSE // 60} мин, потом продолжу.", flush=True)
                 time.sleep(RETRY_PAUSE)
 
-    if args.mode in ("weekly", "base"):
+    if args.mode == "weekly":
         crawl = WeeklyCrawl(fetcher, connection, days, check_share=args.check_share,
-                            regular_only=args.mode == "base",
                             log=lambda m: print(m, flush=True))
         for code in stations:
             patiently(lambda: crawl.station(code))
@@ -119,6 +119,30 @@ def cmd_calendar(args: argparse.Namespace) -> None:
     print("Рейсов по дням:", ", ".join(f"{d} {n}" for d, n in runs))
 
 
+def cmd_node(args: argparse.Namespace) -> None:
+    """Базовая неделя узла: поезда из недельных расписаний станций (node.py)."""
+    fetcher = _fetcher(args)
+    connection = storage.connect(args.db)
+    log = lambda m: print(m, flush=True)  # noqa: E731
+    core = directory(fetcher)
+    for (code,) in connection.execute("SELECT code FROM stations WHERE timetable_fetched"):
+        core.setdefault(code, "")  # станции пилота за пределами справочника
+    print(f"Базовая неделя: станций {len(core)}")
+    crawl = NodeCrawl(fetcher, connection, sorted(core), args.wait_hours, log)
+    try:
+        routes = crawl.run()
+        problems = crawl.check_pages(routes)
+        if args.probe:
+            print(f"Добавлено поездов по датам: {crawl.probe(routes, args.probe)}")
+    except BlockedError as error:
+        print(f"Остановлено: {error}. Скачанное сохранено в кэше — повторите запуск позже.")
+        sys.exit(2)
+    print(f"Сверка со страницами: групп {len(crawl.pages)}, расхождений {len(problems)}")
+    for line in problems:
+        print(f"  {line}")
+    print(f"Готово: {crawl.save(routes)}; запросов в сеть {fetcher.stats['network']}")
+
+
 def cmd_runs(args: argparse.Namespace) -> None:
     """Пересобрать рейсы по уже скачанным расписаниям станций (без запросов в сеть)."""
     connection = storage.connect(args.db)
@@ -131,6 +155,8 @@ def cmd_prices(args: argparse.Namespace) -> None:
     connection = storage.connect(args.db)
     day = args.date.isoformat()
     pairs = reference_pairs(connection, day, args.refs) if args.refs else []
+    if args.week:
+        pairs += week_pairs(connection, day)
     if args.ends:
         # От концов каждого поезда до его остановок — по ним модель считает цену любого участка (fares.py).
         trips = load_trips(connection)
@@ -244,11 +270,19 @@ def cmd_stats(args: argparse.Namespace) -> None:
 
 def cmd_osm(args: argparse.Namespace) -> None:
     """Вытащить станции из выгрузок OSM в маленький JSON."""
+    import json
+
     from . import osm
 
     stations = osm.extract_stations(args.pbf)
+    if args.add and args.out.exists():
+        print(f"Из новых выгрузок: {len(stations)}")
+        stations = osm.merge(json.loads(args.out.read_text(encoding="utf-8")), stations)
     osm.save(stations, args.out)
     print(f"Станций и платформ из OSM: {len(stations)} → {args.out}")
+
+
+MAX_SPEED = 160.0  # км/ч: быстрее пригородные поезда и Ласточки не ходят
 
 
 def cmd_geocode(args: argparse.Namespace) -> None:
@@ -256,13 +290,35 @@ def cmd_geocode(args: argparse.Namespace) -> None:
     import json
     from collections import Counter
 
-    from .geo import distance_km, match_stations
+    from .geo import distance_km, match_stations, misplaced
 
     con = storage.connect(args.db)
     names = dict(con.execute("SELECT code, name FROM stations"))
     adjacency = storage.line_adjacency(con)
     osm_stations = json.loads(args.osm.read_text(encoding="utf-8"))
-    matches = match_stations(names, adjacency, osm_stations)
+    hops = con.execute(
+        "SELECT a.station_code, b.station_code,"
+        " (julianday(b.arrival) - julianday(a.departure)) * 24 * 60"
+        " FROM stop_times a JOIN stop_times b ON a.train_hash = b.train_hash"
+        " AND a.service_date = b.service_date AND b.seq = ("
+        "   SELECT MIN(seq) FROM stop_times c WHERE c.train_hash = a.train_hash"
+        "   AND c.service_date = a.service_date AND c.seq > a.seq AND c.arrival IS NOT NULL)"
+        " WHERE a.departure IS NOT NULL"
+    ).fetchall()
+    reach: dict[tuple[str, str], float] = {}
+    for a, b, minutes in hops:
+        if minutes and minutes > 0:
+            km = minutes / 60 * MAX_SPEED
+            reach[(a, b)] = min(reach.get((a, b), km), km)
+    matches = match_stations(names, adjacency, osm_stations, reach_km=reach)
+    trains: dict[str, list[tuple[str, float]]] = {}
+    for h, code, minutes in con.execute(
+            "SELECT train_hash || service_date, station_code, julianday(COALESCE(departure, arrival)) * 24 * 60"
+            " FROM stop_times WHERE COALESCE(departure, arrival) IS NOT NULL ORDER BY train_hash, service_date, seq"):
+        trains.setdefault(h, []).append((code, minutes))
+    for code in misplaced(matches, list(trains.values()), MAX_SPEED):
+        m = matches.pop(code)
+        print(f"Снята: {names[code]} — по времени поездов не может быть в {m.lat}, {m.lon} ({m.osm_name}, {m.method})")
     con.execute("UPDATE stations SET lat = NULL, lon = NULL, geo_method = NULL, osm_id = NULL, osm_name = NULL")
     con.executemany(
         "UPDATE stations SET lat = ?, lon = ?, geo_method = ?, osm_id = ?, osm_name = ? WHERE code = ?",
@@ -276,21 +332,12 @@ def cmd_geocode(args: argparse.Namespace) -> None:
     print(f"Без координат ({len(missing)}): {', '.join(missing[:60])}")
 
     # Проверка: скорость между соседними остановками одного поезда.
-    rows = con.execute(
-        "SELECT a.station_code, b.station_code,"
-        " (julianday(b.arrival) - julianday(a.departure)) * 24 * 60"
-        " FROM stop_times a JOIN stop_times b ON a.train_hash = b.train_hash"
-        " AND a.service_date = b.service_date AND b.seq = ("
-        "   SELECT MIN(seq) FROM stop_times c WHERE c.train_hash = a.train_hash"
-        "   AND c.service_date = a.service_date AND c.seq > a.seq AND c.arrival IS NOT NULL)"
-        " WHERE a.departure IS NOT NULL"
-    ).fetchall()
     suspicious = {}
-    for a, b, minutes in rows:
+    for a, b, minutes in hops:
         if a in matches and b in matches and minutes and minutes > 0:
             km = distance_km(matches[a].lat, matches[a].lon, matches[b].lat, matches[b].lon)
             speed = km / (minutes / 60)
-            if speed > 160 and km > 3:
+            if speed > MAX_SPEED and km > 3:
                 suspicious[(a, b)] = (km, speed)
     print(f"Подозрительных перегонов (> 160 км/ч): {len(suspicious)}")
     for (a, b), (km, speed) in sorted(suspicious.items(), key=lambda x: -x[1][1])[:25]:
@@ -332,13 +379,17 @@ def main(argv: list[str] | None = None) -> None:
     calendar.add_argument("--days", type=int, default=7)
     calendar.add_argument("--wait-hours", type=float, default=0,
                           help="сколько часов ждать снятия капчи (по 30 мин), прежде чем сдаться")
-    calendar.add_argument("--mode", choices=["base", "weekly", "daily"], default="base",
-                          help="base — базовая неделя: обычное расписание по дням недели, без изменений на даты "
-                               "(по умолчанию; выгружать с export --weekly); weekly — недельное расписание + "
-                               "изменения на даты; daily — каждый день по дате")
+    calendar.add_argument("--mode", choices=["weekly", "daily"], default="weekly",
+                          help="weekly — недельное расписание + изменения на даты; daily — каждый день по дате")
     calendar.add_argument("--check-share", type=float, default=0.05,
                           help="доля дней без изменений, которые всё равно спросить по дате для сверки")
     calendar.set_defaults(func=cmd_calendar)
+
+    node = commands.add_parser("node", help="базовая неделя Московского узла и пилота (выгружать с export --weekly)")
+    node.add_argument("--wait-hours", type=float, default=0, help="сколько часов ждать снятия капчи")
+    node.add_argument("--probe", nargs="*", type=date.fromisoformat, default=[],
+                      help="даты, на которые спросить крупные конечные: поезда нового графика, которых нет в неделе")
+    node.set_defaults(func=cmd_node)
 
     runs_cmd = commands.add_parser("runs", help="пересобрать рейсы по скачанным расписаниям станций")
     runs_cmd.add_argument("--date", type=date.fromisoformat, required=True, help="первый день")
@@ -348,6 +399,8 @@ def main(argv: list[str] | None = None) -> None:
     osm_cmd = commands.add_parser("osm-stations", help="станции из выгрузок OSM (.osm.pbf)")
     osm_cmd.add_argument("pbf", type=Path, nargs="+")
     osm_cmd.add_argument("--out", type=Path, default=DATA_DIR / "osm_stations.json")
+    osm_cmd.add_argument("--add", action="store_true",
+                         help="добавить к уже извлечённым станциям, а не заменить их")
     osm_cmd.set_defaults(func=cmd_osm)
 
     geocode = commands.add_parser("geocode", help="координаты станций по OSM")
@@ -371,6 +424,8 @@ def main(argv: list[str] | None = None) -> None:
     prices.add_argument("--ends", action="store_true",
                         help="цены, нужные модели: от концов каждого поезда до его остановок, "
                              "а для Ласточек и т. п. — между всеми остановками")
+    prices.add_argument("--week", action="store_true",
+                        help="цены для всех поездов базовой недели, экономно: общие опорные концы (fare_refs.py)")
     prices.add_argument("--pairs", nargs="*", default=[], help="отдельные пары КОД:КОД")
     prices.add_argument("--wait-hours", type=float, default=0,
                         help="сколько часов ждать снятия капчи, проверяя раз в 30 минут")

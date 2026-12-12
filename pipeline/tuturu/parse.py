@@ -208,8 +208,9 @@ def trim_train_page(page: str) -> str:
 
 
 _ROW = re.compile(r"<tr id=\"\d+\"[^>]*>(.*?)</tr>", re.S)
+# Станции других регионов tutu ставит полным адресом: https://www.tutu.ru/station.php?…, https://tula.tutu.ru/…
 _STATION = re.compile(
-    r'href="(?:/(?P<region>[a-z]+))?/station\.php\?nnst=(?P<code>\d+)[^"]*"[^>]*>'
+    r'href="(?:https?://[a-z.-]+)?(?:/(?P<region>[a-z]+))?/station\.php\?nnst=(?P<code>\d+)[^"]*"[^>]*>'
     r"(?P<name>.*?)</a>(?P<note>.*?)</td>",
     re.S,
 )

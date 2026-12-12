@@ -12,12 +12,13 @@
   - `tuturu/db.py` — схема SQLite
   - `tuturu/crawl.py` — обход сети
   - `tuturu/osm.py`, `tuturu/geo.py` — станции из OpenStreetMap и сопоставление со станциями tutu
-  - `tuturu/weekly.py` — базовая неделя: недельное расписание станции + запросы по дате только при изменениях
+  - `tuturu/node.py` — узел целиком (Москва): станции из справочника направлений, остановки поездов из недельных расписаний станций, перевозчик — с одной страницы поезда на пару концов маршрута
+  - `tuturu/weekly.py` — календарь коридора: недельное расписание станции + запросы по дате только при изменениях
   - `tuturu/runs.py` — рейсы по дням: шаблон со страницы поезда + время из расписаний станций на дату
-  - `tuturu/prices.py` — сбор цен из поиска tutu по паре станций, `tuturu/fares.py` — модель цен участков
+  - `tuturu/prices.py` — сбор цен из поиска tutu по паре станций, `tuturu/fares.py` — модель цен участков, `tuturu/fare_refs.py` — общие опорные концы, чтобы короткие поезда считать по ценам длинных
   - `tuturu/export.py` — выгрузка сети в JSON для сайта
   - `tests/` — тесты на сохранённых ответах tutu
-- `web/` — сайт и движок поиска (TypeScript): `src/engine/network.ts` — модель сети, `src/engine/raptor.ts` — поиск (McRAPTOR: время, цена, пересадки), `src/engine/planner.ts` — подбор дня и времени поездки, `src/pricing.ts` — скидки и цена билета, `src/map.ts` — карта (MapLibre, подложка OpenFreeMap), `src/main.ts` — форма и выдача, `history.html` + `src/history-data.ts` — история ППК с источниками
+- `web/` — сайт и движок поиска (TypeScript): `src/engine/network.ts` — модель сети, `src/engine/raptor.ts` — поиск (McRAPTOR: время, цена, пересадки), `src/engine/planner.ts` — подбор дня и времени поездки, `src/engine/tracks.ts` — путь экспресса по карте через станции, которые он проезжает, `src/pricing.ts` — скидки и цена билета, `src/map.ts` — карта (MapLibre, подложка OpenFreeMap), `src/main.ts` — форма и выдача, `history.html` + `src/history-data.ts` — история ППК с источниками
 - `data/` — кэш и база (в git не попадает)
 
 ## Запуск
@@ -36,25 +37,45 @@ python -m tuturu station 69510 --date 2026-12-15
 python -m tuturu pilot --date 2026-12-15
 ```
 
-Базовая неделя: обычное расписание станций по дням недели (один запрос на станцию; по дате — только дни,
-о которых tutu предупреждает «Изменения на…», и 5% дней для сверки), затем выгрузка, которая повторяет
-эту неделю на любую дату:
+Базовая неделя Московского узла (все направления из Москвы, МЦД и пилотный коридор): обычное расписание
+станций по дням недели, затем координаты и выгрузка, которая повторяет эту неделю на любую дату.
+Первый раз обход идёт около 3 часов. `--probe` добавляет поезда, которых недельное расписание ещё не знает:
+полезно вскоре после смены графика в декабре.
 
 ```powershell
-python -m tuturu calendar --date 2026-12-15 --days 7 --wait-hours 12
+python -m tuturu --interval 6 node --wait-hours 12 --probe 2026-12-15 2026-12-19
+```
+
+Станции OpenStreetMap для `geocode` лежат в `data/osm_stations.json`. Новый регион добавляется из выгрузки
+Geofabrik (сейчас загружены Центральный, Северо-Западный и Приволжский округа и Беларусь); сам `.osm.pbf`
+потом можно удалить:
+
+```powershell
+python -m tuturu osm-stations region.osm.pbf --add
+```
+
+```powershell
+python -m tuturu geocode
+```
+
+```powershell
 python -m tuturu export --date 2026-12-15 --weekly
 ```
 
-С `--mode weekly` в базу пишутся и изменения на даты (выгрузка без `--weekly`, только на эти дни),
-с `--mode daily` — каждый день спрашивается по дате, как раньше.
+Точные рейсы на конкретные даты, с учётом изменений, собирает `calendar` (только для пилотного коридора;
+`--mode daily` спрашивает каждый день по дате). Выгрузка для них — без `--weekly`, только на эти дни:
+
+```powershell
+python -m tuturu calendar --date 2026-12-15 --days 7 --wait-hours 12
+```
 
 Повторный запуск берёт уже скачанное из кэша `data/cache.sqlite`, в сеть идут только новые запросы.
 
-Цены (после обхода; ~1300 пар для пилота, 7 с между запросами — около 2,5 ч) и проверка модели цен
-на случайных участках:
+Цены базовой недели (после `node` и `geocode`; около 6000 пар — 12–18 часов, уже собранные пары
+пропускаются) и проверка модели цен на случайных участках. После сбора выгрузку надо повторить:
 
 ```powershell
-python -m tuturu --interval 7 prices --date 2026-12-15 --ends --wait-hours 12
+python -m tuturu --interval 6 prices --date 2026-12-15 --week --wait-hours 12
 ```
 
 ```powershell
@@ -64,7 +85,7 @@ python -m tuturu fare-check --date 2026-12-15 --sample 30
 Выгрузить сеть для сайта и поискать маршрут (из папки `web`, после `npm install`):
 
 ```powershell
-cd ..\pipeline; python -m tuturu export --date 2026-12-15 --days 7; cd ..\web
+cd ..\pipeline; python -m tuturu export --date 2026-12-15 --weekly; cd ..\web
 ```
 
 ```powershell

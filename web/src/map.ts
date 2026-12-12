@@ -8,6 +8,7 @@ import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 maplibregl.setWorkerUrl(workerUrl);
 import type { Network } from "./engine/network";
 import type { Journey } from "./engine/raptor";
+import { Tracks } from "./engine/tracks";
 
 const STYLE = "https://tiles.openfreemap.org/styles/positron";
 const PALETTE = ["#2563eb", "#c2410c", "#7c3aed", "#0d9488", "#db2777", "#ca8a04", "#4d7c0f", "#0891b2", "#9f1239", "#57534e"];
@@ -24,8 +25,11 @@ export class MapView {
   readonly map: maplibregl.Map;
   readonly carrierColors = new Map<string, string>();
   private hidden = new Set<string>();
+  private readonly tracks: Tracks;
 
   constructor(container: HTMLElement, private net: Network, private handlers: StationClickHandlers) {
+    this.tracks = new Tracks(net.stations, net.patterns.flatMap((p) =>
+      Array.from(p.stops.slice(1), (stop, i) => [p.stops[i]!, stop] as const)));
     this.map = new maplibregl.Map({
       container,
       style: STYLE,
@@ -60,19 +64,22 @@ export class MapView {
       .forEach(([carrier], i) => this.carrierColors.set(carrier, PALETTE[i % PALETTE.length]!));
   }
 
-  /** Отрезки между соседними остановками; цвет — по перевозчику, который ходит там чаще всего. */
+  /** Отрезки между соседними станциями (поезда без остановок ведём по линии, см. tracks.ts); цвет — по перевозчику, который ходит там чаще всего. */
   private segmentFeatures(): Feature[] {
     const segments = new Map<string, { a: number; b: number; carriers: Map<string, number> }>();
     for (const pattern of this.net.patterns) {
       const carrier = MapView.mainCarrier(this.net.trips[pattern.trips[0]!]!.carrier);
       if (this.hidden.has(carrier)) continue;
       for (let i = 0; i + 1 < pattern.stops.length; i++) {
-        const a = Math.min(pattern.stops[i]!, pattern.stops[i + 1]!);
-        const b = Math.max(pattern.stops[i]!, pattern.stops[i + 1]!);
-        const key = `${a}-${b}`;
-        const seg = segments.get(key) ?? { a, b, carriers: new Map() };
-        seg.carriers.set(carrier, (seg.carriers.get(carrier) ?? 0) + pattern.trips.length);
-        segments.set(key, seg);
+        const path = this.tracks.path(pattern.stops[i]!, pattern.stops[i + 1]!);
+        for (let j = 0; j + 1 < path.length; j++) {
+          const a = Math.min(path[j]!, path[j + 1]!);
+          const b = Math.max(path[j]!, path[j + 1]!);
+          const key = `${a}-${b}`;
+          const seg = segments.get(key) ?? { a, b, carriers: new Map() };
+          seg.carriers.set(carrier, (seg.carriers.get(carrier) ?? 0) + pattern.trips.length);
+          segments.set(key, seg);
+        }
       }
     }
     return [...segments.values()].map(({ a, b, carriers }) => {
@@ -93,10 +100,30 @@ export class MapView {
         id: s.id,
         name: s.name,
         approximate: s.approximate,
-        trains: this.net.patternsAtStop[s.id]!.reduce((n, p) => n + this.net.patterns[p.pattern]!.trips.length, 0),
+        trains: this.trainsAt(s.id),
       },
       geometry: { type: "Point", coordinates: this.lngLat(s.id) },
     }));
+  }
+
+  private trainPath(net: Network, pattern: number, boardPos: number, alightPos: number): number[] {
+    const stops = net.patterns[pattern]!.stops;
+    const path = [stops[boardPos]!];
+    for (let i = boardPos; i < alightPos; i++) path.push(...this.tracks.path(stops[i]!, stops[i + 1]!).slice(1));
+    return path;
+  }
+
+  /** День, за который посчитаны поезда на карте: в базовой неделе это её первый день, например вторник. */
+  get dayName(): string {
+    if (!this.net.raw.meta.repeatWeekly) return "за день";
+    const names = ["воскресенье", "понедельник", "вторник", "среду", "четверг", "пятницу", "субботу"];
+    return `за ${names[new Date(`${this.net.date}T00:00:00Z`).getUTCDay()]}`;
+  }
+
+  /** Сколько поездов останавливается здесь в первый день выгрузки (в сети есть и рейсы соседних дней). */
+  private trainsAt(stationId: number): number {
+    return this.net.patternsAtStop[stationId]!.reduce(
+      (n, p) => n + this.net.patterns[p.pattern]!.trips.filter((t) => this.net.trips[t]!.day === 0).length, 0);
   }
 
   private lngLat(stationId: number): [number, number] {
@@ -116,17 +143,17 @@ export class MapView {
       layout: { "line-cap": "round", "line-join": "round" },
       paint: {
         "line-color": ["get", "color"],
-        "line-width": ["interpolate", ["linear"], ["zoom"], 5, 1.5, 10, 3.5],
+        "line-width": ["interpolate", ["linear"], ["zoom"], 5, 1.8, 10, 3.5],
         "line-opacity": 0.75,
       },
     });
     map.addLayer({
       id: "stations", type: "circle", source: "stations",
       paint: {
-        "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, 1.5, 9, 3.5, 13, 6],
+        "circle-radius": ["interpolate", ["linear"], ["zoom"], 5, 0.5, 7, 1.2, 9, 3, 13, 6],
         "circle-color": ["case", ["get", "approximate"], "#ffffff", "#3f3a35"],
         "circle-stroke-color": "#3f3a35",
-        "circle-stroke-width": ["case", ["get", "approximate"], 1.2, 0.6],
+        "circle-stroke-width": ["interpolate", ["linear"], ["zoom"], 5, 0, 9, ["case", ["get", "approximate"], 1.2, 0.6]],
       },
     });
     map.addLayer({
@@ -190,13 +217,13 @@ export class MapView {
 
   private showStationPopup(id: number, at: LngLatLike): void {
     const s = this.net.stations[id]!;
-    const trains = this.net.patternsAtStop[id]!.reduce((n, p) => n + this.net.patterns[p.pattern]!.trips.length, 0);
+    const trains = this.trainsAt(id);
     const el = document.createElement("div");
     el.innerHTML = `<strong></strong><div class="muted"></div><div class="popup-actions">
       <button data-act="from">Отсюда</button><button data-act="to">Сюда</button></div>`;
     el.querySelector("strong")!.textContent = s.name;
     el.querySelector(".muted")!.textContent =
-      `поездов за день: ${trains}` + (s.approximate ? " · место на карте приблизительное" : "");
+      `поездов ${this.dayName}: ${trains}` + (s.approximate ? " · место на карте приблизительное" : "");
     const popup = new maplibregl.Popup({ closeButton: false }).setLngLat(at).setDOMContent(el).addTo(this.map);
     el.querySelector('[data-act="from"]')!.addEventListener("click", () => { this.handlers.onFrom(id); popup.remove(); });
     el.querySelector('[data-act="to"]')!.addEventListener("click", () => { this.handlers.onTo(id); popup.remove(); });
@@ -210,14 +237,14 @@ export class MapView {
     });
   }
 
-  showJourney(journey: Journey | undefined): void {
+  showJourney(journey?: Journey, net: Network = this.net): void {
     const features: Feature[] = [];
     const points: Feature[] = [];
     if (journey) {
       for (const leg of journey.legs) {
         const coords =
           leg.kind === "train"
-            ? Array.from(this.net.patterns[leg.trip.pattern]!.stops.slice(leg.boardPos, leg.alightPos + 1), (s) => this.lngLat(s))
+            ? this.trainPath(net, leg.trip.pattern, leg.boardPos, leg.alightPos).map((s) => this.lngLat(s))
             : [this.lngLat(leg.from), this.lngLat(leg.to)];
         features.push({ type: "Feature", properties: { kind: leg.kind }, geometry: { type: "LineString", coordinates: coords } });
       }

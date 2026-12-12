@@ -19,10 +19,12 @@ import re
 import sqlite3
 from collections import Counter, defaultdict
 
-# Виды поездов tutu → ценовой класс. Комфорт, укороченные составы и Иволги — по билетам обычной электрички.
+# Виды поездов tutu → ценовой класс. Комфорт, «Стандарт плюс», укороченные составы и Иволги — по билетам обычной
+# электрички (проверено на парах, где ходят и те и другие). Спутники, РЭКС и «Скорые» дороже — свои классы.
 PRICE_CLASS = {
     "simple": "simple",
     "comfort": "simple",
+    "standardPlus": "simple",
     "simpleSixCarriages": "simple",
     "ivolga": "simple",
     "swallowBlue": "swallowBlue",
@@ -33,7 +35,8 @@ EXCLUDED_VEHICLES = {"sapsan", "distant", "twoStorey", "aeroexpress"}
 
 # Если номер поезда не нашёлся в ценах — класс по типу поезда tutu (см. parse.TRAIN_TYPES).
 CLASS_BY_TYPE = {1: "simple", 12: "simple", 21: "simple", 16: "simple", 17: "simple",
-                 18: "simple", 19: "simple", 20: "simple", 22: "simple",
+                 18: "simple", 19: "simple", 20: "simple", 22: "simple", 10: "simple",
+                 2: "sputnik", 3: "concept", 6: "regionExpress",
                  8: "swallowBlue", 15: "swallowBlue", 7: "swallow"}
 
 
@@ -117,9 +120,13 @@ def trip_class(table: FareTable, number: str, type_code: int | None) -> str | No
     return table.class_by_number.get(normalize_number(number)) or CLASS_BY_TYPE.get(type_code or 0)
 
 
-def load_trips(connection: sqlite3.Connection, service_date: str | None = None) -> list[tuple[str, int | None, list[str]]]:
-    """Поезда: (номер, тип, станции остановок по порядку). Без даты — все поезда по их шаблонам (страницам)."""
-    if service_date:
+def load_trips(connection: sqlite3.Connection, service_date: str | None = None, regular: bool = False) -> list[tuple[str, int | None, list[str]]]:
+    """Поезда: (номер, тип, станции остановок по порядку). Без даты — все поезда по их шаблонам (страницам);
+    regular — только поезда базовой недели."""
+    if regular:
+        rows = connection.execute("SELECT train_hash, service_date, number, type_code FROM trains"
+                                  " JOIN regular_trains USING (train_hash)")
+    elif service_date:
         rows = connection.execute("SELECT train_hash, service_date, number, type_code FROM trains WHERE service_date = ?",
                                   (service_date,))
     else:

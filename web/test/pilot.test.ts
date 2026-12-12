@@ -1,4 +1,4 @@
-// Проверки на реальной выгрузке пилота (если она есть: python -m tuturu export --date ...).
+// Проверки на реальной выгрузке сети (если она есть: python -m tuturu export --date ...).
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { Network, type RawNetwork } from "../src/engine/network";
@@ -9,7 +9,7 @@ import { costFunction } from "../src/pricing";
 const file = new URL("../public/data/network.json", import.meta.url);
 const available = existsSync(file);
 
-describe.skipIf(!available)("пилот: случайные запросы", () => {
+describe.skipIf(!available)("реальная сеть: случайные запросы", () => {
   const net = available ? new Network(JSON.parse(readFileSync(file, "utf-8")) as RawNetwork) : undefined!;
 
   it("каждый найденный маршрут физически выполним", () => {
@@ -45,7 +45,7 @@ describe.skipIf(!available)("пилот: случайные запросы", () 
       }
     }
     expect(checked).toBeGreaterThan(50);
-  });
+  }, 120_000);
 
   it("поиск по диапазону находит то же, что поиск от каждой минуты отдельно", () => {
     // Полные цены без скидок — так в поиске участвует и стоимость.

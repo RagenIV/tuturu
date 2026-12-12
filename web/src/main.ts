@@ -244,7 +244,7 @@ interface ResultsView {
 
 function renderResults(mapView: MapView, items: Planned[], view: ResultsView): void {
   results.innerHTML = "";
-  mapView.showJourney(undefined);
+  mapView.showJourney();
   const head = document.createElement("p");
   head.className = "summary-line";
   head.textContent = view.head;
@@ -299,10 +299,10 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
     card.addEventListener("click", () => {
       const open = card.classList.contains("selected");
       cards.forEach(({ card: c }) => { c.classList.remove("selected"); c.querySelector(".sheet")?.remove(); });
-      if (open) return mapView.showJourney(undefined);
+      if (open) return mapView.showJourney();
       card.classList.add("selected");
       card.append(routeSheet(net, j, profile));
-      mapView.showJourney(j);
+      mapView.showJourney(j, net);
     });
     cards.push({ card, journey: j });
     return card;
@@ -410,7 +410,7 @@ function renderLegend(net: Network, mapView: MapView): void {
     const c = MapView.mainCarrier(t.carrier);
     counts.set(c, (counts.get(c) ?? 0) + 1);
   }
-  legend.innerHTML = `<h3>Перевозчики (поездов за день)</h3>`;
+  legend.innerHTML = `<h3>Перевозчики (поездов ${mapView.dayName})</h3>`;
   for (const [carrier, color] of mapView.carrierColors) {
     const button = document.createElement("button");
     button.type = "button";

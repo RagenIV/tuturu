@@ -1,6 +1,6 @@
 import unittest
 
-from tuturu.geo import match_stations, name_variants, names_match
+from tuturu.geo import Match, match_stations, misplaced, name_variants, names_match
 
 
 class NamesTest(unittest.TestCase):
@@ -77,6 +77,23 @@ class MatchTest(unittest.TestCase):
         self.assertEqual(result["b"].method, "interpolated")
         self.assertAlmostEqual(result["b"].lat, 57.02)
         self.assertEqual(result["x"].method, "interpolated")
+
+    def test_distant_express_stop_is_kept_when_travel_time_agrees(self):
+        # У концов есть свои близкие соседи, а средняя остановка — в 111 км от обоих.
+        names = {"a0": "Омега", "a": "Альфа", "b": "Бета-Пасс", "c": "Гамма", "c0": "Сигма"}
+        adjacency = {"a0": {"a"}, "a": {"a0", "b"}, "b": {"a", "c"}, "c": {"b", "c0"}, "c0": {"c"}}
+        stations = [osm(1, "Альфа", 57.0, 34.0), osm(2, "Бета", 58.0, 34.0), osm(3, "Гамма", 59.0, 34.0),
+                    osm(4, "Омега", 56.9, 34.0), osm(5, "Сигма", 59.1, 34.0)]
+        reach = {("a", "b"): 160.0, ("b", "c"): 160.0}  # час пути, по карте ~111 км
+        self.assertNotIn("b", match_stations(names, adjacency, stations))
+        self.assertEqual(match_stations(names, adjacency, stations, reach_km=reach)["b"].osm_id, 2)
+        too_fast = {("a", "b"): 60.0, ("b", "c"): 60.0}
+        self.assertNotIn("b", match_stations(names, adjacency, stations, reach_km=too_fast))
+
+    def test_misplaced_station_is_found_across_unknown_stops(self):
+        matches = {c: Match(c, lat, 34.0, "unique") for c, lat in [("a", 57.0), ("b", 57.1), ("d", 50.0)]}
+        trains = [[("a", 0), ("b", 10), ("нет координат", 15), ("d", 60)]]
+        self.assertEqual(misplaced(matches, trains, 160), ["d"])
 
 
 if __name__ == "__main__":

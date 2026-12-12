@@ -11,7 +11,7 @@ from pathlib import Path
 
 RAILWAY_VALUES = {"station", "halt", "stop"}
 KEEP_TAGS = (
-    "name", "official_name", "alt_name", "old_name", "short_name",
+    "name", "name:ru", "official_name", "alt_name", "old_name", "short_name",
     "railway", "station", "train", "public_transport", "usage",
     "esr:user", "express:user", "uic_ref", "railway:ref", "operator", "network",
 )
@@ -40,6 +40,12 @@ def extract_stations(pbf_paths: list[Path]) -> list[dict]:
                 **{k: node.tags[k] for k in KEEP_TAGS if k in node.tags},
             }
     return sorted(found.values(), key=lambda s: s["osm_id"])
+
+
+def merge(old: list[dict], new: list[dict]) -> list[dict]:
+    """Добавить станции новых выгрузок к уже извлечённым; при совпадении id берём новую запись."""
+    by_id = {s["osm_id"]: s for s in old} | {s["osm_id"]: s for s in new}
+    return sorted(by_id.values(), key=lambda s: s["osm_id"])
 
 
 def save(stations: list[dict], out: Path) -> None:

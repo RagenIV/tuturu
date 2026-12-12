@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS stop_times (
 );
 CREATE INDEX IF NOT EXISTS stop_times_station ON stop_times (station_code, departure);
 
+-- Базовая неделя: какие поезда действуют сейчас и по каким дням недели отправляются с первой остановки.
+-- Их остановки — в trains/stop_times.
+CREATE TABLE IF NOT EXISTS regular_trains (
+    train_hash    TEXT PRIMARY KEY,
+    weekdays      TEXT NOT NULL           -- JSON-список, 1 = пн … 7 = вс
+);
+
 -- Какие пары станций уже спрашивали в поиске tutu (в том числе без поездов).
 CREATE TABLE IF NOT EXISTS fare_queries (
     from_code     TEXT NOT NULL,
@@ -201,3 +208,30 @@ def save_train(
         ],
     )
     db.commit()
+
+
+def clear_regular_trains(db: sqlite3.Connection) -> None:
+    db.execute("DELETE FROM regular_trains")
+
+
+def save_regular_train(
+    db: sqlite3.Connection,
+    source: StationDeparture,
+    carriers: list[str],
+    stops: list[tuple[str, datetime]],
+    weekdays: tuple[int, ...],
+) -> None:
+    """Поезд базовой недели, собранный из расписаний станций (node.py). Заменяет прежний шаблон этого поезда."""
+    h, service_date = source.train_hash, stops[0][1].date().isoformat()
+    db.execute("DELETE FROM trains WHERE train_hash = ?", (h,))
+    db.execute("DELETE FROM stop_times WHERE train_hash = ?", (h,))
+    db.execute(
+        "INSERT INTO trains VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+        (h, service_date, source.number, source.type_code, source.type_name,
+         json.dumps(carriers, ensure_ascii=False), source.route_from_code, source.route_to_code),
+    )
+    db.executemany(
+        "INSERT INTO stop_times VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        [(h, service_date, i, code, t.isoformat(), t.isoformat()) for i, (code, t) in enumerate(stops)],
+    )
+    db.execute("INSERT OR REPLACE INTO regular_trains VALUES (?, ?)", (h, json.dumps(list(weekdays))))

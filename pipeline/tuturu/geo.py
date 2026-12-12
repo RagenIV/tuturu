@@ -26,6 +26,7 @@ _PREFIXES = re.compile(
 _KM = re.compile(r"\b(\d+)\s*(?:-?\s*й)?\s*км\b")
 _NOTE = re.compile(r"по\s*треб|закрыт|тех\s*стоянк|тех$|боковые\s*пути|временно")
 _ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5"}
+_PASSENGER = re.compile(r"\s+пасс(?:ажирск\w+)?$")
 _TRAILING_NUMBER = re.compile(r"\s+\d+$")
 
 # Названия, которые на tutu и в OSM расходятся не по правилам (в основном вокзалы Москвы).
@@ -40,6 +41,7 @@ ALIASES = {
     "москва павелецкая": {"москва пассажирская павелецкая"},
     "москва савеловская": {"москва бутырская", "москва савеловская"},
     "москва рижская": {"москва рижская"},
+    "москва вк восточный": {"восточный вокзал"},
 }
 
 
@@ -120,7 +122,7 @@ class OsmIndex:
         self.by_variant: dict[str, list[int]] = defaultdict(list)
         self.by_first_token: dict[str, set[str]] = defaultdict(set)
         for i, station in enumerate(osm_stations):
-            names = {station.get(k) for k in ("name", "official_name", "alt_name", "old_name", "short_name")}
+            names = {station.get(k) for k in ("name", "name:ru", "official_name", "alt_name", "old_name", "short_name")}
             variants: set[str] = set()
             for name in filter(None, names):
                 for single in name.split(";"):
@@ -130,8 +132,15 @@ class OsmIndex:
                 self.by_first_token[variant.split()[0][:4]].add(variant)
 
     def candidates(self, tutu_name: str) -> list[int]:
+        variants = name_variants(tutu_name)
+        # «Петрозаводск-Пасс» в OSM — просто «Петрозаводск»; пробуем, только если полного названия нет.
+        # Только точное совпадение: иначе «Минск» нашёлся бы как московская «Минская».
+        short = {_PASSENGER.sub("", v) for v in variants} - variants
+        return self._find(variants) or sorted({i for v in short for i in self.by_variant.get(v, ())})
+
+    def _find(self, variants: set[str]) -> list[int]:
         found: set[int] = set()
-        for variant in name_variants(tutu_name):
+        for variant in variants:
             exact = self.by_variant.get(variant)
             if exact:
                 found.update(exact)
@@ -147,8 +156,20 @@ def match_stations(
     adjacency: dict[str, set[str]],
     osm_stations: list[dict],
     max_neighbor_km: float = 25.0,
+    reach_km: dict[tuple[str, str], float] | None = None,
 ) -> dict[str, Match]:
-    """Вернуть координаты для станций tutu. adjacency — соседи по линии (в обе стороны)."""
+    """Вернуть координаты для станций tutu. adjacency — соседи по линии (в обе стороны).
+    reach_km — сколько поезд может проехать между соседями за время по расписанию: у экспрессов соседние
+    остановки бывают в 100 км друг от друга, и это не однофамильцы."""
+    reach_km = reach_km or {}
+
+    def plausible(code: str, lat: float, lon: float) -> bool:
+        """Расстояния до соседей по линии согласуются со временем в пути."""
+        near = [(n, distance_km(lat, lon, result[n].lat, result[n].lon))
+                for n in adjacency.get(code, ()) if n in result and n != code]
+        limits = [(km, reach_km.get((code, n)) or reach_km.get((n, code)) or 0) for n, km in near]
+        return bool(limits) and all(0.2 * limit <= km <= limit for km, limit in limits)
+
     index = OsmIndex(osm_stations)
     candidates = {code: index.candidates(name) for code, name in tutu_names.items()}
     result: dict[str, Match] = {}
@@ -170,7 +191,7 @@ def match_stations(
         near = [result[n] for n in _within_hops(adjacency, code, 2) if n in result and n != code]
         if len(near) >= 2:
             closest = min(distance_km(result[code].lat, result[code].lon, m.lat, m.lon) for m in near)
-            if closest > 2 * max_neighbor_km:
+            if closest > 2 * max_neighbor_km and not plausible(code, result[code].lat, result[code].lon):
                 del result[code]
 
     # Итеративно выбираем среди кандидатов ближайшего к найденным соседям.
@@ -201,6 +222,31 @@ def match_stations(
                 place(code, preferred(same_place), "neighbors")
                 changed = True
 
+    # Однофамильцев выбирали, когда была найдена лишь часть соседей, — перепроверяем по всем: место должно быть
+    # рядом с двумя ближайшими соседями по линии, а не с одним («Пионерская» у Одинцова — и она же в метро).
+    for _ in range(5):
+        moved = False
+        for code, match in list(result.items()):
+            if match.method != "neighbors":
+                continue
+            near = [result[n] for n in adjacency.get(code, ()) if n in result and n != code]
+            if len(near) < 2:
+                continue
+
+            def off_line(i: int) -> float:
+                s = osm_stations[i]
+                return sum(sorted(distance_km(s["lat"], s["lon"], m.lat, m.lon) for m in near)[:2])
+
+            cands = candidates[code]
+            best = min(cands, key=off_line)
+            s = osm_stations[best]
+            if distance_km(s["lat"], s["lon"], match.lat, match.lon) > 3.0:
+                place(code, preferred([i for i in cands if distance_km(
+                    osm_stations[i]["lat"], osm_stations[i]["lon"], s["lat"], s["lon"]) <= 3.0]), "neighbors")
+                moved = True
+        if not moved:
+            break
+
     # Без кандидатов — середина между найденными соседями.
     changed = True
     while changed:
@@ -218,6 +264,34 @@ def match_stations(
                 result[code] = Match(code, lat, lon, "interpolated")
                 changed = True
     return result
+
+
+def misplaced(matches: dict[str, Match], trains: list[list[tuple[str, float]]], max_speed: float) -> list[str]:
+    """Станции, куда поезд не успел бы доехать: однофамильцы, которых не с кем было сверить, потому что
+    у соседей нет координат. trains — остановки поездов с минутами. Сравниваем соседние остановки с известными
+    местами, снимаем самую противоречивую станцию и повторяем."""
+    pairs: dict[tuple[str, str], float] = {}
+    for stops in trains:
+        known = [(c, t) for c, t in stops if c in matches]
+        for (a, ta), (b, tb) in zip(known, known[1:]):
+            if a != b:
+                pairs[(a, b)] = min(pairs.get((a, b), math.inf), tb - ta)
+    dropped: list[str] = []
+    while True:
+        bad: dict[str, int] = defaultdict(int)
+        total: dict[str, int] = defaultdict(int)
+        for (a, b), minutes in pairs.items():
+            if a in dropped or b in dropped:
+                continue
+            km = distance_km(matches[a].lat, matches[a].lon, matches[b].lat, matches[b].lon)
+            wrong = km > 3 and km > max(minutes, 1) / 60 * max_speed
+            for code in (a, b):
+                total[code] += 1
+                bad[code] += wrong
+        worst = max(bad, key=lambda c: (bad[c] / total[c], bad[c]), default=None)
+        if worst is None or not bad[worst]:
+            return dropped
+        dropped.append(worst)
 
 
 def _within_hops(adjacency: dict[str, set[str]], start: str, hops: int) -> set[str]:

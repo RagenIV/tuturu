@@ -65,6 +65,14 @@ class TrainPageTest(unittest.TestCase):
         self.assertEqual(stops[-1].region, "spb")
         self.assertIsNone(stops[0].region)
 
+    def test_absolute_station_links(self):
+        """Станции других регионов tutu ставит полным адресом — они не должны теряться."""
+        page = read("view_ad20adaecc.html").replace('href="/station.php', 'href="https://www.tutu.ru/station.php')
+        page = page.replace('href="/spb/station.php', 'href="https://www.tutu.ru/spb/station.php')
+        self.assertEqual(parse_train_page(page).stops, self.page.stops)
+        page = page.replace("https://www.tutu.ru/station", "https://tula.tutu.ru/station")
+        self.assertEqual(parse_train_page(page).stops, self.page.stops)
+
     def test_trim_keeps_page_parseable(self):
         raw = read("view_ad20adaecc.html")
         trimmed = trim_train_page(raw)

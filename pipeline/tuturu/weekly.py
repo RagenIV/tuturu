@@ -66,14 +66,6 @@ def days_to_fetch(timetable: StationTimetable, base: date, days: Iterable[date])
     return result, unknown
 
 
-def merge_regular(dated: StationTimetable, regular: StationTimetable) -> StationTimetable:
-    """Обычное расписание дня: недельное, плюс поезда из ответа по дате, которых в недельном нет и у которых
-    нет пометки об изменениях (так попадают поезда нового графика, если неделя снята на его стыке)."""
-    known = {d.train_hash for d in regular.departures}
-    extra = [d for d in dated.departures if d.train_hash not in known and not d.warning]
-    return replace(regular, departures=regular.departures + extra)
-
-
 def spot_check(code: str, day: date, share: float) -> bool:
     """Выбрать день для сверки. Детерминированно: повторный запуск выбирает те же дни и берёт их из кэша."""
     return zlib.crc32(f"{code}:{day.isoformat()}".encode()) % 10_000 < share * 10_000
@@ -93,8 +85,6 @@ class WeeklyCrawl:
     db: sqlite3.Connection
     days: list[date]
     check_share: float = 0.05
-    # True — базовая неделя: изменения на даты не записываем, только обычное расписание (merge_regular).
-    regular_only: bool = False
     log: Callable[[str], None] = print
     stats: Counter = field(default_factory=Counter)
     mismatches: list[str] = field(default_factory=list)
@@ -134,9 +124,6 @@ class WeeklyCrawl:
                         self.stats["check_mismatch"] += 1
                         self.mismatches.append(
                             f"{weekly.name} ({code}) {day}: лишних {len(extra)}, недостающих {len(missing)}")
-                if self.regular_only:
-                    actual = merge_regular(actual, expected)
-                    storage.save_station_timetable(self.db, actual, day.isoformat())
                 departures = actual.departures
             else:
                 storage.save_station_timetable(self.db, expected, day.isoformat())

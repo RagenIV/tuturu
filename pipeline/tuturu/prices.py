@@ -169,3 +169,35 @@ def all_stop_pairs(trips, classes) -> list[tuple[str, str]]:
                     seen.add(key)
                     pairs[(stops[i], stops[j])] = None
     return list(pairs)
+
+
+def week_pairs(connection, service_date: str) -> list[tuple[str, str]]:
+    """Пары, которых хватит на цены всех поездов базовой недели; уже спрошенные не повторяем.
+
+    Обычный тариф — по общим опорным концам (fare_refs.py), Ласточки — все пары остановок,
+    остальные (РЭКС, Спутник, «Скорый») — от концов каждого поезда.
+    """
+    from .fare_refs import orient, plan_pairs
+    from .fares import load_fares, load_trips, trip_class
+    from .geo import distance_km
+
+    place = {c: (lat, lon) for c, lat, lon in connection.execute(
+        "SELECT code, lat, lon FROM stations WHERE lat IS NOT NULL")}
+    table = load_fares(connection, service_date)
+    known = {frozenset(p) for p in connection.execute(
+        "SELECT from_code, to_code FROM fare_queries WHERE service_date = ?", (service_date,))}
+    by_class: dict[str, list] = {}
+    for number, type_code, stops in load_trips(connection, regular=True):
+        stops = [s for s in stops if s in place]
+        if len(stops) >= 2:
+            by_class.setdefault(trip_class(table, number, type_code) or "", []).append((number, type_code, stops))
+
+    def distance(a: str, b: str) -> float:
+        return distance_km(*place[a], *place[b])
+
+    simple = [tuple(s) for _, _, s in by_class.pop("simple", [])]
+    pairs = orient(plan_pairs(simple, known, distance), simple)
+    for cls, trips in sorted(by_class.items()):
+        pairs += all_stop_pairs(trips, lambda *_: cls) if cls.startswith("swallow") else end_pairs(trips)
+    unique = {frozenset(p): p for p in reversed(pairs)}
+    return [p for p in pairs if unique.pop(frozenset(p), None) and frozenset(p) not in known]
