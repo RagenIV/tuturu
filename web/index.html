@@ -24,7 +24,12 @@
         </div>
         <datalist id="station-names"></datalist>
 
-        <div class="row">
+        <div class="mode" role="radiogroup" aria-label="Когда ехать">
+          <label><input type="radio" name="mode" value="date" checked /><span>В определённый день</span></label>
+          <label><input type="radio" name="mode" value="plan" /><span>Подобрать, когда ехать</span></label>
+        </div>
+
+        <div class="row when-date">
           <label>Дата
             <input name="date" type="date" required />
           </label>
@@ -40,6 +45,23 @@
             </select>
           </label>
         </div>
+
+        <div class="row when-plan" hidden>
+          <label>Дни
+            <select name="days">
+              <option value="any" selected>любые</option>
+              <option value="weekdays">будни</option>
+              <option value="weekends">выходные</option>
+            </select>
+          </label>
+          <label>Выезд не раньше
+            <input name="planFrom" type="time" value="05:00" />
+          </label>
+          <label>и не позже
+            <input name="planTo" type="time" value="23:59" />
+          </label>
+        </div>
+        <p class="note when-plan" hidden>Ищу по всем дням, на которые есть расписание, и выбираю лучшее время: меньше в пути, дешевле, с меньшим числом пересадок.</p>
 
         <details class="more">
           <summary>Пересадки и стоимость</summary>

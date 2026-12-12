@@ -1,7 +1,8 @@
 import "./style.css";
 import { clock, duration, parseClock } from "./engine/format";
 import { Network, type Category, type RawNetwork } from "./engine/network";
-import { DEFAULT_TRANSFER_MINUTES, pickBest, searchWindow, type Journey } from "./engine/raptor";
+import { planDates, planDay, type DayFilter, type Planned } from "./engine/planner";
+import { DEFAULT_TRANSFER_MINUTES, pickBest, searchWindow, type Journey, type SearchOptions } from "./engine/raptor";
 import { MapView, ROUTE_COLOR } from "./map";
 import { costFunction, journeyPrice, legPrice, priceText, rub, type Profile } from "./pricing";
 
@@ -73,6 +74,7 @@ async function main(): Promise<void> {
   restoreSettings();
   syncDiscounts();
   syncLimits();
+  syncMode();
 
   form.addEventListener("submit", (e) => { e.preventDefault(); search(); });
   document.querySelector("#swap")!.addEventListener("click", () => {
@@ -84,7 +86,11 @@ async function main(): Promise<void> {
   for (const name of ["unlimitedTransfers", "autoBuffer"]) {
     field<HTMLInputElement>(name).addEventListener("change", () => { syncLimits(); saveSettings(); });
   }
+  form.querySelectorAll<HTMLInputElement>("input[name=mode]").forEach((radio) =>
+    radio.addEventListener("change", () => { syncMode(); saveSettings(); }));
   form.addEventListener("change", saveSettings);
+  // Перебор дней идёт с паузами; новый поиск отменяет недоделанный.
+  let searchSeq = 0;
 
   function maybeSearch(): void {
     if (field<HTMLInputElement>("from").value && field<HTMLInputElement>("to").value) search();
@@ -98,25 +104,86 @@ async function main(): Promise<void> {
       return;
     }
     if (from === to) return showMessage("Станции отправления и назначения совпадают.");
+    saveSettings();
+    const seq = ++searchSeq;
+    if (planMode()) {
+      void plan(from, to, seq);
+      return;
+    }
     const date = dateField.value;
     if (!date || date < firstDate || date > lastDate) {
       return showMessage(`Расписание есть на ${period}. Выберите дату из этих дней.`);
     }
-    saveSettings();
     const dayNet = networkFor(date);
     const profile = readProfile();
     const started = performance.now();
     const journeys = searchWindow(dayNet, [from], [to], parseClock(field<HTMLInputElement>("time").value),
-      Number(field<HTMLSelectElement>("window").value) * 60, {
-        maxTransfers: field<HTMLInputElement>("unlimitedTransfers").checked
-          ? undefined : Number(field<HTMLInputElement>("maxTransfers").value),
-        minTransferMinutes: field<HTMLInputElement>("autoBuffer").checked
-          ? DEFAULT_TRANSFER_MINUTES : Number(field<HTMLInputElement>("buffer").value),
-        cost: costFunction(dayNet, profile),
-      });
-    const rate = Number(field<HTMLInputElement>("rubPerHour").value) || DEFAULT_RUB_PER_HOUR;
-    renderResults(dayNet, mapView, journeys, from, to, performance.now() - started, profile, rate, lastDate);
+      Number(field<HTMLSelectElement>("window").value) * 60, searchOptions(dayNet, profile));
+    const head = `${net.stations[from]!.name} → ${net.stations[to]!.name}, ${dayText(date)}: ` +
+      `вариантов ${journeys.length} · ${(performance.now() - started).toFixed(0)} мс`;
+    renderResults(mapView, journeys.map((journey) => ({ date, net: dayNet, journey })), {
+      head, profile, rate: readRate(), showDates: false,
+      empty: "В этом окне на электричках не доехать. Попробуйте окно побольше, другое время или больше пересадок." +
+        (date === lastDate ? ` Расписание собрано по ${dayText(lastDate)}, поэтому поездки, которые идут дальше, не находятся.` : ""),
+    });
   }
+
+  /** Без даты и часа: перебираем подходящие дни и выбираем, когда ехать. */
+  async function plan(from: number, to: number, seq: number): Promise<void> {
+    const filter = field<HTMLSelectElement>("days").value as DayFilter;
+    const dates = planDates(firstDate, lastDate, filter);
+    if (!dates.length) return showMessage(`Среди дней ${period} таких нет.`);
+    const departFrom = parseClock(field<HTMLInputElement>("planFrom").value || "00:00");
+    const departTo = Math.min(1440, parseClock(field<HTMLInputElement>("planTo").value || "23:59"));
+    if (departTo < departFrom) return showMessage("«Не позже» должно быть позже, чем «не раньше».");
+    const profile = readProfile();
+    const started = performance.now();
+    results.innerHTML = `<p class="summary-line"></p><div class="progress"><div style="width:0"></div></div>`;
+    const status = results.querySelector<HTMLElement>(".summary-line")!;
+    const bar = results.querySelector<HTMLElement>(".progress > div")!;
+    const found: Planned[] = [];
+    for (const [i, date] of dates.entries()) {
+      status.textContent = `Перебираю дни: ${dayText(date)} (${i + 1} из ${dates.length})…`;
+      await new Promise((resolve) => setTimeout(resolve, 0)); // дать странице отрисоваться
+      if (seq !== searchSeq) return;
+      const dayNet = networkFor(date);
+      found.push(...planDay(dayNet, { from: [from], to: [to], departFrom, departTo }, searchOptions(dayNet, profile)));
+      bar.style.width = `${((i + 1) / dates.length) * 100}%`;
+    }
+    const span = dates.length === 1 ? dayText(dates[0]!) : `${dayText(dates[0]!)} — ${dayText(dates[dates.length - 1]!)}`;
+    const head = `${net.stations[from]!.name} → ${net.stations[to]!.name}, ${span}` +
+      `${filter === "any" ? "" : filter === "weekends" ? " (выходные)" : " (будни)"}: ` +
+      `вариантов ${found.length} · ${((performance.now() - started) / 1000).toFixed(1)} с`;
+    renderResults(mapView, found, {
+      head, profile, rate: readRate(), showDates: true, perDay: dates.length > 1,
+      empty: "Ни в один из этих дней на электричках не доехать. Попробуйте расширить время выезда или разрешить больше пересадок.",
+    });
+  }
+
+  function searchOptions(dayNet: Network, profile: Profile): SearchOptions {
+    return {
+      maxTransfers: field<HTMLInputElement>("unlimitedTransfers").checked
+        ? undefined : Number(field<HTMLInputElement>("maxTransfers").value),
+      minTransferMinutes: field<HTMLInputElement>("autoBuffer").checked
+        ? DEFAULT_TRANSFER_MINUTES : Number(field<HTMLInputElement>("buffer").value),
+      cost: costFunction(dayNet, profile),
+    };
+  }
+}
+
+function readRate(): number {
+  return Number(field<HTMLInputElement>("rubPerHour").value) || DEFAULT_RUB_PER_HOUR;
+}
+
+function planMode(): boolean {
+  return form.querySelector<HTMLInputElement>("input[name=mode]:checked")?.value === "plan";
+}
+
+function syncMode(): void {
+  const planning = planMode();
+  form.querySelectorAll<HTMLElement>(".when-date").forEach((el) => (el.hidden = planning));
+  form.querySelectorAll<HTMLElement>(".when-plan").forEach((el) => (el.hidden = !planning));
+  form.querySelector<HTMLButtonElement>(".go")!.textContent = planning ? "Подобрать время" : "Найти маршрут";
 }
 
 /** «вт, 15 декабря» */
@@ -143,23 +210,32 @@ function readProfile(): Profile {
   return { discounts };
 }
 
-function renderResults(
-  net: Network, mapView: MapView, journeys: Journey[], from: number, to: number, ms: number,
-  profile: Profile, rate: number, lastDate: string,
-): void {
+interface ResultsView {
+  head: string;
+  empty: string;
+  profile: Profile;
+  rate: number;
+  /** Показывать день отправления на карточках (планирование). */
+  showDates: boolean;
+  /** Добавить список «лучший вариант в каждый день». */
+  perDay?: boolean;
+}
+
+function renderResults(mapView: MapView, items: Planned[], view: ResultsView): void {
   results.innerHTML = "";
   mapView.showJourney(undefined);
   const head = document.createElement("p");
   head.className = "summary-line";
-  head.textContent = `${net.stations[from]!.name} → ${net.stations[to]!.name}, ${dayText(net.date)}: ` +
-    `вариантов ${journeys.length} · ${ms.toFixed(0)} мс`;
+  head.textContent = view.head;
   results.append(head);
-  if (!journeys.length) {
-    showMessage("В этом окне на электричках не доехать. Попробуйте окно побольше, другое время или больше пересадок." +
-      (net.date === lastDate ? ` Расписание собрано по ${dayText(lastDate)}, поэтому поездки, которые идут дальше, не находятся.` : ""));
+  if (!items.length) {
+    showMessage(view.empty);
     results.prepend(head);
     return;
   }
+  const { profile, rate } = view;
+  const journeys = items.map((i) => i.journey);
+  const itemOf = new Map(items.map((i) => [i.journey, i]));
   const { fastest, cheapest, optimal } = pickBest(journeys, rate)!;
   const anyCost = journeys.some((j) => j.cost > 0);
   const badgesOf = (j: Journey): [string, string][] => {
@@ -171,10 +247,17 @@ function renderResults(
   };
 
   const cards: { card: HTMLButtonElement; journey: Journey }[] = [];
-  const makeCard = (j: Journey): HTMLButtonElement => {
+  const makeCard = (j: Journey, withBadges = true): HTMLButtonElement => {
+    const { net, date } = itemOf.get(j)!;
     const card = document.createElement("button");
     card.type = "button";
     card.className = "card";
+    if (view.showDates) {
+      const when = document.createElement("div");
+      when.className = "when";
+      when.textContent = dayText(date);
+      card.append(when);
+    }
     const times = document.createElement("div");
     times.className = "times";
     times.innerHTML = `<span></span><span class="dur"></span><span class="price"></span>`;
@@ -187,7 +270,7 @@ function renderResults(
     }
     const meta = document.createElement("div");
     meta.className = "meta";
-    for (const [text, cls] of badgesOf(j)) meta.append(span(text, cls));
+    if (withBadges) for (const [text, cls] of badgesOf(j)) meta.append(span(text, cls));
     meta.append(span(j.transfers === 0 ? "без пересадок" : `пересадок: ${j.transfers}`));
     const cats = new Set(j.legs.flatMap((l) => (l.kind === "train" ? [l.trip.category] : [])));
     for (const c of cats) meta.append(span(net.raw.meta.categories[c], "cat"));
@@ -213,7 +296,24 @@ function renderResults(
     note.textContent = `Оптимальный — меньше всего «цена + ${rate} ₽ за каждый час в пути».`;
     results.append(note);
   }
-  const rest = journeys.filter((j) => !picks.includes(j));
+  if (view.perDay) {
+    // В каждый день — его лучший вариант по тому же правилу, что «оптимальный» (без цен — самый быстрый).
+    const byDay = new Map<string, Journey[]>();
+    for (const i of items) byDay.set(i.date, [...(byDay.get(i.date) ?? []), i.journey]);
+    const days = document.createElement("details");
+    days.className = "day-list";
+    days.open = true;
+    const summary = document.createElement("summary");
+    summary.textContent = `Лучшее в каждый день: ${byDay.size}`;
+    days.append(summary);
+    for (const date of [...byDay.keys()].sort()) {
+      const best = pickBest(byDay.get(date)!, rate)!;
+      days.append(makeCard(anyCost ? best.optimal : best.fastest, false));
+    }
+    results.append(days);
+  }
+  const rest = journeys.filter((j) => !picks.includes(j))
+    .sort((a, b) => itemOf.get(a)!.date.localeCompare(itemOf.get(b)!.date) || a.departure - b.departure);
   if (rest.length) {
     const all = document.createElement("details");
     all.className = "all-options";
@@ -319,7 +419,7 @@ function syncLimits(): void {
   if (auto) field<HTMLInputElement>("buffer").value = String(DEFAULT_TRANSFER_MINUTES);
 }
 
-const SAVED = ["from", "to", "time", "window", "unlimitedTransfers", "maxTransfers", "autoBuffer", "buffer", "privileged", "rubPerHour", ...CATEGORIES.map((c) => `d_${c}`)];
+const SAVED = ["mode", "from", "to", "time", "window", "days", "planFrom", "planTo", "unlimitedTransfers", "maxTransfers", "autoBuffer", "buffer", "privileged", "rubPerHour", ...CATEGORIES.map((c) => `d_${c}`)];
 
 function saveSettings(): void {
   const data: Record<string, string | boolean> = {};

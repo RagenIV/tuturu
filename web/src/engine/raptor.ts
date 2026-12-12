@@ -22,6 +22,11 @@ export interface SearchOptions {
   minTransferMinutes?: number;
   /** Сколько стоит участок для этого пассажира. Не задано — всё бесплатно, ищем только по времени. */
   cost?: CostFn;
+  /**
+   * Время отправления неважно (планирование без даты и часа): вариант отбрасывается, если уже найден не более
+   * долгий в пути, не дороже и не с большим числом поездов — пусть даже в другое время. Сильно сокращает перебор.
+   */
+  byDuration?: boolean;
 }
 
 export interface TrainLeg {
@@ -116,6 +121,7 @@ interface RouteLabel {
   tripIdx: number;
   boardPos: number;
   from: Label;
+  dropped?: boolean;
 }
 
 /**
@@ -134,13 +140,32 @@ function rangeMcRaptor(
   const best: Bag[] = net.stations.map(() => new Bag());
   const atTargets = new Bag(true); // для отсечения: всё, что хуже уже найденного до цели, не продолжаем
   const found: Label[] = [];
+  // Для byDuration: (время в пути, стоимость, поездов) найденных вариантов. Выезды перебираются от поздних
+  // к ранним, а вариант, найденный при выезде start, выезжает не раньше start, так что label.time − start —
+  // оценка сверху его времени в пути: отбрасывать по ней безопасно.
+  const byDuration = options.byDuration ?? false;
+  const durations: { minutes: number; cost: number; round: number }[] = [];
+  let start = 0;
+  const slower = (time: number, cost: number, round: number): boolean =>
+    byDuration && durations.some((d) => d.minutes <= time - start && d.cost <= cost && d.round <= round);
 
   const tryAdd = (label: Label): boolean => {
-    if (atTargets.dominates(label)) return false;
+    if (atTargets.dominates(label) || (label.round > 0 && slower(label.time, label.cost, label.round))) return false;
     if (!best[label.stop]!.add(label)) return false;
     if (targets.has(label.stop) && label.round > 0) {
       atTargets.add({ ...label });
       found.push(label);
+      if (byDuration) {
+        const d = { minutes: label.time - start, cost: label.cost, round: label.round };
+        if (!slower(label.time, label.cost, label.round)) {
+          // Храним только не вытесненные — список короткий, проверка быстрая.
+          for (let i = durations.length - 1; i >= 0; i--) {
+            const x = durations[i]!;
+            if (d.minutes <= x.minutes && d.cost <= x.cost && d.round <= x.round) durations.splice(i, 1);
+          }
+          durations.push(d);
+        }
+      }
     }
     return true;
   };
@@ -156,7 +181,7 @@ function rangeMcRaptor(
     }
   };
 
-  for (const start of [...starts].sort((a, b) => b - a)) {
+  for (start of [...starts].sort((a, b) => b - a)) {
     let fresh: Label[] = [];
     for (const stop of from) {
       // Иначе вариант «подождать на вокзале до поезда после окна» вытеснил бы варианты внутри окна.
@@ -194,11 +219,20 @@ function rangeMcRaptor(
       for (let pos = startPos; pos < pattern.stops.length; pos++) {
         const stop = pattern.stops[pos]!;
         // Выйти здесь из каждого поезда, в который уже сели.
+        let dropped = false;
         for (const r of route) {
           const trip = net.trips[pattern.trips[r.tripIdx]!]!;
+          const arrival = trip.arr[pos]!;
+          // Цена участка не меньше нуля, так что r.from.cost — оценка снизу. Если даже по ней приезд хуже найденного
+          // до цели, то дальше по этому поезду — тем более: время только растёт. Поезд больше не просматриваем.
+          if (atTargets.dominatesValues(arrival, arrival, r.from.cost, k) || slower(arrival, r.from.cost, k)) {
+            r.dropped = dropped = true;
+            continue;
+          }
+          if (best[stop]!.dominatesValues(arrival + buffer, arrival, r.from.cost, k)) continue;
           const legCost = costOf(trip, r.boardPos, pos);
-          const arrival = trip.arr[pos]!, cost = r.from.cost + legCost;
-          if (atTargets.dominatesValues(arrival, arrival, cost, k) || best[stop]!.dominatesValues(arrival + buffer, arrival, cost, k)) continue;
+          const cost = r.from.cost + legCost;
+          if (atTargets.dominatesValues(arrival, arrival, cost, k) || slower(arrival, cost, k) || best[stop]!.dominatesValues(arrival + buffer, arrival, cost, k)) continue;
           const label: Label = {
             time: trip.arr[pos]!, ready: trip.arr[pos]! + buffer, cost: r.from.cost + legCost, round: k, stop,
             prev: r.from,
@@ -206,6 +240,7 @@ function rangeMcRaptor(
           };
           if (tryAdd(label)) byTrain.push(label);
         }
+        if (dropped) route = route.filter((r) => !r.dropped);
         // Сесть здесь на ближайший поезд после каждого варианта прошлого раунда.
         for (const from of boardable.get(stop) ?? []) {
           if (from.dead) continue;

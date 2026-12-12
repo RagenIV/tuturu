@@ -147,3 +147,18 @@ input:disabled { background: #f5f3f0; color: var(--muted); }
 .all-options[open] { display: flex; }
 .all-options summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); padding: 4px 0; }
 .all-options .card { margin-top: 8px; }
+
+/* Переключатель «в определённый день / подобрать». */
+.mode { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line); border-radius: var(--radius); padding: 3px; gap: 3px; background: #f7f5f2; }
+.mode label { flex-direction: row; justify-content: center; cursor: pointer; font-size: 13px; color: var(--ink); }
+.mode input { position: absolute; opacity: 0; pointer-events: none; }
+.mode span { width: 100%; text-align: center; padding: 6px 8px; border-radius: 7px; }
+.mode input:checked + span { background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.12); font-weight: 600; }
+.mode input:focus-visible + span { outline: 2px solid var(--accent); }
+[hidden] { display: none !important; }
+.card .when { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 2px; text-transform: none; }
+.day-list { display: flex; flex-direction: column; gap: 8px; }
+.day-list > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); padding: 4px 0; }
+.day-list .card { margin-top: 8px; }
+.progress { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
+.progress > div { height: 100%; background: var(--accent); transition: width 0.15s; }

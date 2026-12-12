@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 SEARCH_URL = "https://www.tutu.ru/rasp.php?st1={a}&st2={b}&date={date}"
 TRIM_VERSION = 1
@@ -27,7 +27,7 @@ class Offer:
     from_code: str        # старые коды станций tutu (как в расписаниях)
     to_code: str
     price_kop: int | None
-    price_type: str       # approximate / exact
+    price_type: str       # approximate / exact / absent (цены нет, tutu присылает 0)
     sale_status: str
 
 
@@ -76,7 +76,9 @@ def trim_search_page(text: str) -> str:
 
 def parse_search(trimmed: str) -> list[Offer]:
     data = json.loads(trimmed)
-    return [Offer(*row) for row in data["offers"]]
+    offers = [Offer(*row) for row in data["offers"]]
+    # «absent» — tutu цену не знает и пишет 0 ₽; ноль приняли бы за бесплатный проезд.
+    return [replace(o, price_kop=None) if o.price_type == "absent" else o for o in offers]
 
 
 def save_fares(connection, service_date: str, from_code: str, to_code: str, offers: list[Offer]) -> int:

@@ -66,3 +66,15 @@ class HelpersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AbsentPriceTest(unittest.TestCase):
+    def test_absent_price_is_unknown_not_free(self):
+        import json
+        from tuturu.prices import parse_search
+        row = ["6754/6753", "simple", "Электричка", "2026-12-15T15:42:00+03:00", "2026-12-15T16:30:00+03:00",
+               "83010", "69810"]
+        trimmed = json.dumps({"v": 1, "offers": [row + [0, "absent", ""], row + [21700, "approximate", ""]]})
+        absent, known = parse_search(trimmed)
+        self.assertIsNone(absent.price_kop)
+        self.assertEqual(known.price_kop, 21700)

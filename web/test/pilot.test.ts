@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { Network, type RawNetwork } from "../src/engine/network";
 import { paretoFilter, searchWindow, type Journey } from "../src/engine/raptor";
+import { paretoByDuration, planDay } from "../src/engine/planner";
 import { costFunction } from "../src/pricing";
 
 const file = new URL("../public/data/network.json", import.meta.url);
@@ -68,4 +69,23 @@ describe.skipIf(!available)("пилот: случайные запросы", () 
     }
     expect(compared).toBeGreaterThan(5);
   }, 60_000); // ~1450 поминутных поисков по неделе рейсов
+  it("планирование без часа находит то же, что полный поиск за сутки", () => {
+    const cost = costFunction(net, { discounts: { electric: 0, electric_seat: 0, swallow: 0, swallow_seat: 0 } });
+    // Из равных по (в пути, цена, пересадки) поиски могут оставить разные выезды — сравниваем сами значения.
+    const key = (j: Journey) => `${j.duration}:${j.cost}:${j.transfers}`;
+    let seed = 11;
+    const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const busy = net.stations.filter((s) => net.patternsAtStop[s.id]!.length > 0);
+    let compared = 0;
+    for (let q = 0; q < 25; q++) {
+      const from = busy[Math.floor(random() * busy.length)]!;
+      const to = busy[Math.floor(random() * busy.length)]!;
+      if (from.id === to.id) continue;
+      const planned = planDay(net, { from: [from.id], to: [to.id], departFrom: 0, departTo: 1440 }, { cost });
+      const full = searchWindow(net, [from.id], [to.id], 0, 1440, { cost });
+      expect(planned.map((p) => key(p.journey)).sort()).toEqual(paretoByDuration(full).map(key).sort());
+      compared += planned.length;
+    }
+    expect(compared).toBeGreaterThan(5);
+  }, 60_000);
 });

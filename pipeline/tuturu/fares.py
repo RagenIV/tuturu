@@ -92,7 +92,9 @@ def load_fares(connection: sqlite3.Connection, service_date: str) -> FareTable:
     seen: dict[tuple[str, str, str], Counter] = defaultdict(Counter)
     numbers: dict[str, Counter] = defaultdict(Counter)
     for a, b, number, vehicle, price in connection.execute(
-        "SELECT from_code, to_code, number, vehicle, price_kop FROM fares WHERE service_date = ?", (service_date,)
+        "SELECT from_code, to_code, number, vehicle, price_kop FROM fares"
+        " WHERE service_date = ? AND price_type != 'absent'",  # старые записи «цены нет» хранились как 0
+        (service_date,)
     ):
         cls = price_class(vehicle)
         if cls is None or price is None:

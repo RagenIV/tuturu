@@ -16,7 +16,7 @@
   - `tuturu/prices.py` — сбор цен из поиска tutu по паре станций, `tuturu/fares.py` — модель цен участков
   - `tuturu/export.py` — выгрузка сети в JSON для сайта
   - `tests/` — тесты на сохранённых ответах tutu
-- `web/` — сайт и движок поиска (TypeScript): `src/engine/network.ts` — модель сети, `src/engine/raptor.ts` — поиск (McRAPTOR: время, цена, пересадки), `src/pricing.ts` — скидки и цена билета, `src/map.ts` — карта (MapLibre, подложка OpenFreeMap), `src/main.ts` — форма и выдача
+- `web/` — сайт и движок поиска (TypeScript): `src/engine/network.ts` — модель сети, `src/engine/raptor.ts` — поиск (McRAPTOR: время, цена, пересадки), `src/engine/planner.ts` — подбор дня и времени поездки, `src/pricing.ts` — скидки и цена билета, `src/map.ts` — карта (MapLibre, подложка OpenFreeMap), `src/main.ts` — форма и выдача
 - `data/` — кэш и база (в git не попадает)
 
 ## Запуск

@@ -66,6 +66,8 @@ export interface Trip {
   /** Время по позициям шаблона, минуты от полуночи дня поиска (по Москве). */
   arr: Int32Array;
   dep: Int32Array;
+  /** Кэш цен участков, общий у поездов с одинаковыми шаблоном и тарифом (см. Network.fare). */
+  fares?: (Fare | null | undefined)[];
 }
 
 /** Маршрутный шаблон: поезда с одинаковой последовательностью остановок, которые не обгоняют друг друга. */
@@ -98,6 +100,7 @@ export class Network {
   /**
    * Кэш цен участков: поиск спрашивает цену миллион раз, а различных участков — тысячи. Ключ — шаблон
    * и тариф поезда (класс и концы маршрута); значение — цены по (посадка × длина шаблона + высадка), null — неизвестна.
+   * Таблица привязывается к поезду (trip.fares), чтобы не собирать ключ на каждый вопрос.
    */
   private readonly fareCache = new Map<string, (Fare | null | undefined)[]>();
 
@@ -176,9 +179,13 @@ export class Network {
   fare(trip: Trip, boardPos: number, alightPos: number): Fare | undefined {
     if (!trip.priceClass) return undefined;
     const n = this.patterns[trip.pattern]!.stops.length;
-    const key = `${trip.pattern}|${trip.priceClass}|${trip.fareFrom}|${trip.fareTo}`;
-    let cache = this.fareCache.get(key);
-    if (!cache) this.fareCache.set(key, (cache = new Array(n * n)));
+    let cache = trip.fares;
+    if (!cache) {
+      const key = `${trip.pattern}|${trip.priceClass}|${trip.fareFrom}|${trip.fareTo}`;
+      cache = this.fareCache.get(key);
+      if (!cache) this.fareCache.set(key, (cache = new Array(n * n)));
+      trip.fares = cache;
+    }
     let value = cache[boardPos * n + alightPos];
     if (value === undefined) value = cache[boardPos * n + alightPos] = this.computeFare(trip, boardPos, alightPos) ?? null;
     return value ?? undefined;

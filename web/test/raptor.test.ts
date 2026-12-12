@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { clock, duration, parseClock } from "../src/engine/format";
 import { Network, type RawNetwork } from "../src/engine/network";
-import { pickBest, searchWindow, type CostFn } from "../src/engine/raptor";
+import { isWeekend, paretoByDuration, planDates } from "../src/engine/planner";
+import { pickBest, searchWindow, type CostFn, type Journey } from "../src/engine/raptor";
 
 // Станции: 0 A, 1 B, 2 C, 3 D, 4 E (E в 500 м от C)
 function network(trips: RawNetwork["trips"], footpaths: RawNetwork["footpaths"] = []): Network {
@@ -267,5 +268,24 @@ describe("Календарь рейсов", () => {
     const night = net.trips.find((trip) => trip.number === "6005")!;
     expect(night.day).toBe(-1);
     expect([night.dep[0], night.arr[1]]).toEqual([t(23, 30) - 1440, t(0, 40)]);
+  });
+});
+
+describe("Подбор, когда ехать", () => {
+  it("выбирает дни по фильтру", () => {
+    expect(isWeekend("2026-12-19")).toBe(true);
+    expect(isWeekend("2026-12-21")).toBe(false);
+    expect(planDates("2026-12-15", "2026-12-21", "any")).toHaveLength(7);
+    expect(planDates("2026-12-15", "2026-12-21", "weekends")).toEqual(["2026-12-19", "2026-12-20"]);
+    expect(planDates("2026-12-15", "2026-12-21", "weekdays")).toEqual(
+      ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18", "2026-12-21"]);
+  });
+
+  it("сравнивает по времени в пути, а не по часу выезда", () => {
+    const j = (departure: number, duration: number, cost: number, transfers = 0) =>
+      ({ departure, arrival: departure + duration, duration, cost, transfers, legs: [] }) as Journey;
+    const kept = paretoByDuration([j(600, 90, 500), j(900, 90, 500), j(300, 120, 300), j(700, 130, 400)]);
+    // Одинаковые по всем трём — остаётся ранний выезд; 130 мин за 400 ₽ хуже 120 мин за 300 ₽.
+    expect(kept.map((x) => x.departure)).toEqual([600, 300]);
   });
 });
