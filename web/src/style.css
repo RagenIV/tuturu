@@ -162,3 +162,28 @@ input:disabled { background: #f5f3f0; color: var(--muted); }
 .day-list .card { margin-top: 8px; }
 .progress { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; }
 .progress > div { height: 100%; background: var(--accent); transition: width 0.15s; }
+
+/* Страница «История ППК». */
+body.history-page { display: block; height: auto; overflow: auto; }
+.history { max-width: 760px; margin: 0 auto; padding: 24px 20px 48px; line-height: 1.5; }
+.history h1 { font-size: 26px; letter-spacing: -0.02em; margin: 8px 0 6px; }
+.history .lead, .history .foot { color: var(--muted); font-size: 14px; }
+.history a { color: var(--accent); }
+.history .back { margin: 0; font-size: 14px; }
+.history .mark { background: #fde7d9; border-radius: 4px; padding: 0 5px; color: #9a3412; }
+.toc { display: flex; flex-direction: column; gap: 4px; margin: 14px 0 6px; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius); font-size: 14px; }
+.carrier { margin-top: 30px; }
+.carrier h2 { font-size: 19px; margin: 0 0 4px; }
+.carrier .summary { margin: 0; }
+.carrier .wiki { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+.timeline { list-style: none; margin: 14px 0 0; padding: 0; border-left: 2px solid var(--line); }
+.timeline li { display: grid; grid-template-columns: 130px 1fr; gap: 12px; padding: 8px 0 8px 14px; position: relative; font-size: 14px; }
+.timeline li::before { content: ""; position: absolute; left: -6px; top: 14px; width: 10px; height: 10px; border-radius: 50%; background: #fff; border: 2px solid var(--muted); }
+.timeline li.notable { background: #fff7f2; border-radius: 0 8px 8px 0; }
+.timeline li.notable::before { border-color: var(--accent); background: var(--accent); }
+.timeline .when { font-weight: 600; font-variant-numeric: tabular-nums; }
+.timeline p { margin: 0; }
+.timeline .src { font-size: 12px; }
+.carrier .gaps { font-size: 13px; color: var(--muted); font-style: italic; margin: 8px 0 0; }
+@media (max-width: 560px) { .timeline li { grid-template-columns: 1fr; gap: 2px; } }
+.history-link { font-size: 13px; }

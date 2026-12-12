@@ -63,8 +63,12 @@ async function main(): Promise<void> {
   const today = new Date().toISOString().slice(0, 10);
   dateField.value = today >= firstDate && today <= lastDate ? today : firstDate;
   const period = firstDate === lastDate ? dayText(firstDate) : `${dayText(firstDate)} — ${dayText(lastDate)}`;
-  document.querySelector("#credits")!.textContent =
-    `Расписание на ${period}. ${raw.meta.attribution.join(" · ")} · Подложка: OpenFreeMap`;
+  const credits = document.querySelector("#credits")!;
+  credits.textContent = `Расписание на ${period}. ${raw.meta.attribution.join(" · ")} · Подложка: OpenFreeMap · `;
+  const historyLink = document.createElement("a");
+  historyLink.href = "history.html";
+  historyLink.textContent = "История ППК";
+  credits.append(historyLink);
 
   const mapView = new MapView(document.querySelector("#map")!, net, {
     onFrom: (id) => { field<HTMLInputElement>("from").value = label(id); maybeSearch(); },
@@ -385,6 +389,7 @@ function renderLegend(net: Network, mapView: MapView): void {
   const legend = document.querySelector<HTMLElement>("#legend")!;
   const counts = new Map<string, number>();
   for (const t of net.trips) {
+    if (t.day !== 0) continue; // в сети дня есть и рейсы соседних дней
     const c = MapView.mainCarrier(t.carrier);
     counts.set(c, (counts.get(c) ?? 0) + 1);
   }
@@ -402,6 +407,11 @@ function renderLegend(net: Network, mapView: MapView): void {
     });
     legend.append(button);
   }
+  const more = document.createElement("a");
+  more.className = "history-link";
+  more.href = "history.html";
+  more.textContent = "История перевозчиков →";
+  legend.append(more);
 }
 
 function syncDiscounts(): void {
