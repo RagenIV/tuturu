@@ -134,6 +134,9 @@ def save_station_timetable(
         " timetable_fetched = 1",
         (timetable.code, timetable.name, timetable.tz_region, offset),
     )
+    # День станции записываем целиком заново: отменённый поезд не должен остаться от прошлого раза.
+    db.execute("DELETE FROM station_departures WHERE station_code = ? AND service_date = ?",
+               (timetable.code, service_date))
     db.executemany(
         "INSERT OR REPLACE INTO station_departures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [

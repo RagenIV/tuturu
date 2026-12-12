@@ -269,6 +269,24 @@ describe("Календарь рейсов", () => {
     expect(night.day).toBe(-1);
     expect([night.dep[0], night.arr[1]]).toEqual([t(23, 30) - 1440, t(0, 40)]);
   });
+  it("базовая неделя повторяется на любую дату", () => {
+    // Неделя с понедельника 14.12: бит 0 — пн, 5 — сб, 6 — вс.
+    const week: RawNetwork = {
+      ...raw([
+        ["7001", "electric", "", [[A, null, t(8)], [B, t(9), null]], null, undefined, undefined, 0b0011111], // будни
+        ["7002", "electric", "", [[A, null, t(10)], [B, t(11), null]], null, undefined, undefined, 0b1100000], // выходные
+        ["7003", "electric", "", [[B, null, t(23, 30)], [C, t(24, 30), null]], null, undefined, undefined, 0b1000000], // вс, ночной
+      ]),
+      meta: { firstDate: "2026-12-14", calendarStart: "2026-12-14", repeatWeekly: true, categories: {} as never, attribution: [] },
+    };
+    const numbers = (date: string) => searchWindow(new Network(week, date), [A], [B], 0, 1439).map((j) => j.legs[0]!.kind === "train" ? j.legs[0]!.trip.number : "");
+    expect(numbers("2027-06-02")).toEqual(["7001"]); // среда через полгода
+    expect(numbers("2027-06-05")).toEqual(["7002"]); // суббота
+    expect(numbers("2026-12-07")).toEqual(["7001"]); // понедельник до снятой недели
+    // Ночной воскресный виден в понедельник как рейс накануне.
+    const monday = new Network(week, "2027-06-07");
+    expect(monday.trips.find((trip) => trip.number === "7003")?.day).toBe(-1);
+  });
 });
 
 describe("Подбор, когда ехать", () => {

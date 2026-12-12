@@ -1,6 +1,6 @@
 import "./style.css";
 import { clock, duration, parseClock } from "./engine/format";
-import { Network, type Category, type RawNetwork } from "./engine/network";
+import { Network, addDays, type Category, type RawNetwork } from "./engine/network";
 import { planDates, planDay, type DayFilter, type Planned } from "./engine/planner";
 import { DEFAULT_TRANSFER_MINUTES, pickBest, searchWindow, type Journey, type SearchOptions } from "./engine/raptor";
 import { MapView, ROUTE_COLOR } from "./map";
@@ -26,7 +26,11 @@ async function main(): Promise<void> {
   }
   const raw = (await response.json()) as RawNetwork;
   const net = new Network(raw);
-  const firstDate = net.date, lastDate = raw.meta.lastDate ?? net.date;
+  // Базовая неделя повторяется на любую дату: ищем от сегодняшнего дня без верхней границы.
+  const weekly = raw.meta.repeatWeekly === true;
+  const today = localToday();
+  const firstDate = weekly ? today : net.date;
+  const lastDate = weekly ? FAR_FUTURE : raw.meta.lastDate ?? net.date;
   // Сеть на каждый день поиска строим один раз: рейсы этого дня, накануне и двух следующих.
   const byDate = new Map<string, Network>([[net.date, net]]);
   const networkFor = (date: string): Network => {
@@ -58,13 +62,17 @@ async function main(): Promise<void> {
     names.get(text.trim().toLowerCase()) ?? net.stationByName(text)?.id;
 
   const dateField = field<HTMLInputElement>("date");
-  dateField.min = firstDate;
-  dateField.max = lastDate;
-  const today = new Date().toISOString().slice(0, 10);
+  if (!weekly) {
+    dateField.min = firstDate;
+    dateField.max = lastDate;
+  }
   dateField.value = today >= firstDate && today <= lastDate ? today : firstDate;
-  const period = firstDate === lastDate ? dayText(firstDate) : `${dayText(firstDate)} — ${dayText(lastDate)}`;
+  const period = weekly ? "любую дату"
+    : firstDate === lastDate ? dayText(firstDate) : `${dayText(firstDate)} — ${dayText(lastDate)}`;
   const credits = document.querySelector("#credits")!;
-  credits.textContent = `Расписание на ${period}. ${raw.meta.attribution.join(" · ")} · Подложка: OpenFreeMap · `;
+  credits.textContent = (weekly
+    ? `Обычное расписание по дням недели (снято с недели от ${dayText(net.date)}); праздничные и ремонтные изменения не учтены. `
+    : `Расписание на ${period}. `) + `${raw.meta.attribution.join(" · ")} · Подложка: OpenFreeMap · `;
   const historyLink = document.createElement("a");
   historyLink.href = "history.html";
   historyLink.textContent = "История ППК";
@@ -115,7 +123,7 @@ async function main(): Promise<void> {
       return;
     }
     const date = dateField.value;
-    if (!date || date < firstDate || date > lastDate) {
+    if (!date || (!weekly && (date < firstDate || date > lastDate))) {
       return showMessage(`Расписание есть на ${period}. Выберите дату из этих дней.`);
     }
     const dayNet = networkFor(date);
@@ -135,7 +143,8 @@ async function main(): Promise<void> {
   /** Без даты и часа: перебираем подходящие дни и выбираем, когда ехать. */
   async function plan(from: number, to: number, seq: number): Promise<void> {
     const filter = field<HTMLSelectElement>("days").value as DayFilter;
-    const dates = planDates(firstDate, lastDate, filter);
+    // Подбираем на ближайшую неделю: дальше расписание повторяется.
+    const dates = planDates(firstDate, weekly ? addDays(firstDate, 6) : lastDate, filter);
     if (!dates.length) return showMessage(`Среди дней ${period} таких нет.`);
     const departFrom = parseClock(field<HTMLInputElement>("planFrom").value || "00:00");
     const departTo = Math.min(1440, parseClock(field<HTMLInputElement>("planTo").value || "23:59"));
@@ -188,6 +197,14 @@ function syncMode(): void {
   form.querySelectorAll<HTMLElement>(".when-date").forEach((el) => (el.hidden = planning));
   form.querySelectorAll<HTMLElement>(".when-plan").forEach((el) => (el.hidden = !planning));
   form.querySelector<HTMLButtonElement>(".go")!.textContent = planning ? "Подобрать время" : "Найти маршрут";
+}
+
+const FAR_FUTURE = "9999-12-31";
+
+/** Сегодня по часам пользователя, YYYY-MM-DD. */
+function localToday(): string {
+  const now = new Date();
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
 }
 
 /** «вт, 15 декабря» */

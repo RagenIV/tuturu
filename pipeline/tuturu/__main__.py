@@ -14,6 +14,7 @@ from .fetch import BlockedError, Fetcher
 from .parse import parse_station_api
 from .fares import load_fares, load_trips, trip_class
 from .runs import build_runs
+from .weekly import WeeklyCrawl
 from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs
 
 RETRY_PAUSE = 30 * 60  # секунд ожидания, если tutu показал капчу
@@ -80,23 +81,38 @@ def cmd_calendar(args: argparse.Namespace) -> None:
     stations = [code for (code,) in connection.execute(
         "SELECT code FROM stations WHERE timetable_fetched ORDER BY code")]
     days = [args.date + timedelta(days=i) for i in range(args.days)]
-    print(f"Календарь: {days[0]} — {days[-1]}, станций {len(stations)}")
+    print(f"Календарь: {days[0]} — {days[-1]}, станций {len(stations)}, режим {args.mode}")
     deadline = time.monotonic() + args.wait_hours * 3600
-    for day in days:
+
+    def patiently(step) -> None:
+        """Повторять шаг после капчи (всё скачанное берётся из кэша), пока не выйдет время ожидания."""
         while True:
-            # Повтор дня после капчи начинается заново, но всё скачанное берётся из кэша.
-            crawler = Crawler(fetcher, connection, day, log=lambda m: print(m, flush=True))
             try:
-                outcome = crawl_day(crawler, stations)
-                break
+                return step()
             except BlockedError as error:
                 if time.monotonic() + RETRY_PAUSE > deadline:
                     print(f"Остановлено: {error}. Скачанное сохранено в кэше — повторите запуск позже.")
                     sys.exit(2)
                 print(f"{datetime.now():%H:%M} {error}. Пауза {RETRY_PAUSE // 60} мин, потом продолжу.", flush=True)
                 time.sleep(RETRY_PAUSE)
-        print(f"{day}: {dict(outcome)}, ошибок {len(crawler.errors)}; "
-              f"запросов в сеть {fetcher.stats['network']}, из кэша {fetcher.stats['cache']}", flush=True)
+
+    if args.mode in ("weekly", "base"):
+        crawl = WeeklyCrawl(fetcher, connection, days, check_share=args.check_share,
+                            regular_only=args.mode == "base",
+                            log=lambda m: print(m, flush=True))
+        for code in stations:
+            patiently(lambda: crawl.station(code))
+        print(f"Готово: {crawl.summary()}, ошибок {crawl.stats['errors']}", flush=True)
+        for line in crawl.mismatches:
+            print(f"  расхождение при сверке: {line}")
+    else:
+        for day in days:
+            def one_day():
+                crawler = Crawler(fetcher, connection, day, log=lambda m: print(m, flush=True))
+                return crawler, crawl_day(crawler, stations)
+            crawler, outcome = patiently(one_day)
+            print(f"{day}: {dict(outcome)}, ошибок {len(crawler.errors)}; "
+                  f"запросов в сеть {fetcher.stats['network']}, из кэша {fetcher.stats['cache']}", flush=True)
     stats = build_runs(connection, days[0], days[-1])
     print(f"Рейсы: {stats}")
     runs = connection.execute("SELECT service_date, COUNT(*) FROM runs GROUP BY 1 ORDER BY 1").fetchall()
@@ -287,7 +303,8 @@ def cmd_export(args: argparse.Namespace) -> None:
     from .export import export_network
 
     fare_date = args.fare_date.isoformat() if args.fare_date else None
-    summary = export_network(storage.connect(args.db), args.date.isoformat(), args.days, args.out, fare_date)
+    summary = export_network(storage.connect(args.db), args.date.isoformat(), args.days, args.out, fare_date,
+                             weekly=args.weekly)
     print(f"Выгружено в {args.out}: {summary}")
 
 
@@ -315,6 +332,12 @@ def main(argv: list[str] | None = None) -> None:
     calendar.add_argument("--days", type=int, default=7)
     calendar.add_argument("--wait-hours", type=float, default=0,
                           help="сколько часов ждать снятия капчи (по 30 мин), прежде чем сдаться")
+    calendar.add_argument("--mode", choices=["base", "weekly", "daily"], default="base",
+                          help="base — базовая неделя: обычное расписание по дням недели, без изменений на даты "
+                               "(по умолчанию; выгружать с export --weekly); weekly — недельное расписание + "
+                               "изменения на даты; daily — каждый день по дате")
+    calendar.add_argument("--check-share", type=float, default=0.05,
+                          help="доля дней без изменений, которые всё равно спросить по дате для сверки")
     calendar.set_defaults(func=cmd_calendar)
 
     runs_cmd = commands.add_parser("runs", help="пересобрать рейсы по скачанным расписаниям станций")
@@ -334,6 +357,8 @@ def main(argv: list[str] | None = None) -> None:
     export = commands.add_parser("export", help="сеть в JSON для сайта")
     export.add_argument("--date", type=date.fromisoformat, required=True, help="первый день расписания")
     export.add_argument("--days", type=int, default=7, help="сколько дней (рейсы собирает calendar или runs)")
+    export.add_argument("--weekly", action="store_true",
+                        help="базовая неделя с --date: расписание повторяется каждую неделю на любую дату")
     export.add_argument("--fare-date", type=date.fromisoformat, help="дата, на которую собраны цены (по умолчанию --date)")
     export.add_argument("--out", type=Path,
                         default=DATA_DIR.parent / "web" / "public" / "data" / "network.json")

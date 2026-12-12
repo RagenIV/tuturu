@@ -6,7 +6,7 @@ import html
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 # Коды типов поездов из перечисления на фронтенде tutu (station.php).
 TRAIN_TYPES = {
@@ -40,6 +40,7 @@ class StationDeparture:
     route_to_code: str
     route_to_name: str
     weekdays: tuple[int, ...]  # 1 = пн … 7 = вс
+    warning: str = ""  # «Изменения на 14-18, 21-25 декабря» и т. п.
 
 
 @dataclass
@@ -84,9 +85,83 @@ def parse_station_api(text: str) -> StationTimetable:
                 route_to_code=str(end.get("code", "")),
                 route_to_name=end.get("name", ""),
                 weekdays=tuple(item.get("schedule") or ()),
+                warning=((item.get("warning") or {}).get("text") or "").strip(),
             )
         )
     return result
+
+
+_MONTHS = {
+    "января": 1, "февраля": 2, "марта": 3, "апреля": 4, "мая": 5, "июня": 6,
+    "июля": 7, "августа": 8, "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12,
+}
+
+
+def change_dates(text: str, base: date) -> set[date] | None:
+    """Даты из предупреждения tutu: «Изменения на 12-13, 19-20 декабря», «Изменения на 30 декабря - 3 января»,
+    «Изменения в ночь с 15 на 16 декабря». Пустой текст — пустое множество. None — текст не разобран:
+    тогда надёжнее считать, что меняется любой день. Год — ближайший к base."""
+    text = text.strip()
+    if not text:
+        return set()
+    night = re.fullmatch(r"Изменения в ночь с (\d+) на (\d+) ([а-я]+)", text)
+    if night:
+        text = f"Изменения на {night[1]}-{night[2]} {night[3]}"
+    if text.startswith("Изменения в ночи "):
+        # «в ночи 12/13, с 18/19 по 19/20 декабря»: ночь N/M задевает оба дня, «с A/B по C/D» — дни A…D.
+        body = text[len("Изменения в ночи "):]
+        body = re.sub(r"с (\d+)/\d+ по \d+/(\d+)", r"\1-\2", body)
+        body = re.sub(r"(\d+)/(\d+)", r"\1-\2", body)
+        text = "Изменения на " + body
+    match = re.fullmatch(r"Изменения на (.+)", text)
+    if not match:
+        return None
+    # Пункты: [день, месяц, последний день, его месяц]; месяц пишется после группы дней.
+    items: list[list[int | None]] = []
+    expect_end = False
+    for token in re.findall(r"\d+|[-–—]|,|[а-я]+|\S", match[1]):
+        if token.isdigit():
+            if expect_end and items:
+                items[-1][2] = int(token)
+            else:
+                items.append([int(token), None, None, None])
+            expect_end = False
+        elif token in "-–—":
+            if not items:
+                return None
+            expect_end = True
+        elif token in (",", ";", "на", "и"):  # «…декабря; на 6, 9 января»
+            expect_end = False
+        elif token in _MONTHS:
+            month = _MONTHS[token]
+            for item in items:
+                if item[1] is None:
+                    item[1] = month
+                if item[2] is not None and item[3] is None:
+                    item[3] = month
+        else:
+            return None
+    if not items or any(i[1] is None or (i[2] is not None and i[3] is None) for i in items):
+        return None
+    result: set[date] = set()
+    for start_day, start_month, end_day, end_month in items:
+        try:
+            first = _nearest(base, start_month, start_day)
+            last = _nearest(first, end_month, end_day) if end_day is not None else first
+        except ValueError:
+            return None
+        if last < first or (last - first).days > 120:
+            return None
+        while first <= last:
+            result.add(first)
+            first += timedelta(days=1)
+    return result
+
+
+def _nearest(base: date, month: int, day: int) -> date:
+    """Дата с таким днём и месяцем, ближайшая к base (через Новый год — в соседнем году)."""
+    candidates = [date(base.year + k, month, day) for k in (-1, 0, 1)]
+    return min(candidates, key=lambda d: abs((d - base).days))
 
 
 # ------------------------------------------------------------ поезд (view.php)

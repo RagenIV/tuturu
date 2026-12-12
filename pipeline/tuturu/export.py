@@ -13,6 +13,9 @@
   footpaths: [[id станции, id станции, минуты пешком без запаса, метры], ...] — в обе стороны одной записью
   fares:     {min: {класс: копейки}, pairs: [[класс, код станции, код станции, копейки], ...]} —
              цены tutu по неупорядоченным парам; цену участка движок считает по формуле из fares.py
+
+Базовая неделя (export --weekly): meta.repeatWeekly = true, calendarStart = firstDate, lastDate нет;
+биты дней 0…6 — дни недели начиная с calendarStart, расписание повторяется каждую неделю на любую дату.
 """
 
 from __future__ import annotations
@@ -55,9 +58,11 @@ def walk_minutes(km: float) -> int:
 
 
 def export_network(db: sqlite3.Connection, first_date: str, days: int, out: Path,
-                   fare_date: str | None = None) -> dict:
+                   fare_date: str | None = None, weekly: bool = False) -> dict:
     first = date.fromisoformat(first_date)
-    start = first - timedelta(days=1)
+    if weekly:
+        days = 7  # рейсы накануне не нужны: в повторяющейся неделе это рейсы седьмого дня
+    start = first if weekly else first - timedelta(days=1)
     last = first + timedelta(days=days - 1)
     window = (start.isoformat(), last.isoformat())
 
@@ -124,7 +129,7 @@ def export_network(db: sqlite3.Connection, first_date: str, days: int, out: Path
         "version": 3,
         "meta": {
             "firstDate": first.isoformat(),
-            "lastDate": last.isoformat(),
+            **({"repeatWeekly": True} if weekly else {"lastDate": last.isoformat()}),
             "calendarStart": start.isoformat(),
             "timezone": "Europe/Moscow",
             "categories": CATEGORY_NAMES,

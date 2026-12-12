@@ -25,6 +25,8 @@ export interface RawNetwork {
     firstDate?: string;
     lastDate?: string;
     calendarStart?: string;
+    /** Базовая неделя: биты 0…6 — дни недели от calendarStart, расписание повторяется на любую дату. */
+    repeatWeekly?: boolean;
     categories: Record<Category, string>;
     attribution: string[];
   };
@@ -126,9 +128,11 @@ export class Network {
     const groups = new Map<string, Trip[]>();
     const start = this.raw.meta.calendarStart;
     const dayIndex = start ? daysBetween(start, this.date) : 0;
+    const weekly = this.raw.meta.repeatWeekly === true;
+    const bit = (day: number) => (weekly ? (((dayIndex + day) % 7) + 7) % 7 : dayIndex + day);
     this.raw.trips.forEach(([number, category, carrier, stops, priceClass, fareFrom, fareTo, days]) => {
       for (const day of DAY_OFFSETS) {
-        if (days === undefined ? day !== 0 : !runsOn(days, dayIndex + day)) continue;
+        if (days === undefined ? day !== 0 : !runsOn(days, bit(day))) continue;
         const shift = day * 1440;
         const arr = new Int32Array(stops.length);
         const dep = new Int32Array(stops.length);
