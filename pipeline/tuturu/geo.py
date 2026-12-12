@@ -26,6 +26,7 @@ _PREFIXES = re.compile(
 _KM = re.compile(r"\b(\d+)\s*(?:-?\s*й)?\s*км\b")
 _NOTE = re.compile(r"по\s*треб|закрыт|тех\s*стоянк|тех$|боковые\s*пути|временно")
 _ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5"}
+_NEW = re.compile(r" нов(ый|ая|ое|ые)$")
 _PASSENGER = re.compile(r"\s+пасс(?:ажирск\w+)?$")
 _TRAILING_NUMBER = re.compile(r"\s+\d+$")
 
@@ -138,6 +139,13 @@ class OsmIndex:
         short = {_PASSENGER.sub("", v) for v in variants} - variants
         return self._find(variants) or sorted({i for v in short for i in self.by_variant.get(v, ())})
 
+    def similar(self, tutu_name: str) -> list[int]:
+        """Все похожие станции, даже если есть точный тёзка; «Славск-Новый» — это и «Славск» в OSM."""
+        variants = name_variants(tutu_name)
+        variants |= {short for v in variants for short in (_PASSENGER.sub("", v), _NEW.sub("", v)) if short}
+        return sorted({i for v in variants for other in self.by_first_token.get(v.split()[0][:4], ())
+                       if names_match(v, other) for i in self.by_variant[other]})
+
     def _find(self, variants: set[str]) -> list[int]:
         found: set[int] = set()
         for variant in variants:
@@ -194,33 +202,41 @@ def match_stations(
             if closest > 2 * max_neighbor_km and not plausible(code, result[code].lat, result[code].lon):
                 del result[code]
 
-    # Итеративно выбираем среди кандидатов ближайшего к найденным соседям.
-    changed = True
-    while changed:
-        changed = False
-        for code, cands in candidates.items():
-            if code in result or not cands:
-                continue
-            near = [result[n] for n in _within_hops(adjacency, code, 2) if n in result]
-            if not near:
-                continue
-            best = min(
-                cands,
-                key=lambda i: min(
-                    distance_km(osm_stations[i]["lat"], osm_stations[i]["lon"], m.lat, m.lon)
+    def choose_near_neighbors() -> None:
+        """Итеративно выбираем среди кандидатов ближайшего к найденным соседям."""
+        changed = True
+        while changed:
+            changed = False
+            for code, cands in candidates.items():
+                if code in result or not cands:
+                    continue
+                near = [result[n] for n in _within_hops(adjacency, code, 2) if n in result]
+                if not near:
+                    continue
+                best = min(
+                    cands,
+                    key=lambda i: min(
+                        distance_km(osm_stations[i]["lat"], osm_stations[i]["lon"], m.lat, m.lon)
+                        for m in near
+                    ),
+                )
+                gap = min(
+                    distance_km(osm_stations[best]["lat"], osm_stations[best]["lon"], m.lat, m.lon)
                     for m in near
-                ),
-            )
-            gap = min(
-                distance_km(osm_stations[best]["lat"], osm_stations[best]["lon"], m.lat, m.lon)
-                for m in near
-            )
-            if gap <= max_neighbor_km:
-                same_place = [i for i in cands if distance_km(
-                    osm_stations[i]["lat"], osm_stations[i]["lon"],
-                    osm_stations[best]["lat"], osm_stations[best]["lon"]) <= 3.0]
-                place(code, preferred(same_place), "neighbors")
-                changed = True
+                )
+                if gap <= max_neighbor_km or plausible(code, osm_stations[best]["lat"], osm_stations[best]["lon"]):
+                    same_place = [i for i in cands if distance_km(
+                        osm_stations[i]["lat"], osm_stations[i]["lon"],
+                        osm_stations[best]["lat"], osm_stations[best]["lon"]) <= 3.0]
+                    place(code, preferred(same_place), "neighbors")
+                    changed = True
+
+    choose_near_neighbors()
+    # Точный тёзка на другом конце страны закрывает похожее название рядом — пробуем и похожие, но только возле соседей.
+    for code, name in tutu_names.items():
+        if code not in result:
+            candidates[code] = index.similar(name)
+    choose_near_neighbors()
 
     # Однофамильцев выбирали, когда была найдена лишь часть соседей, — перепроверяем по всем: место должно быть
     # рядом с двумя ближайшими соседями по линии, а не с одним («Пионерская» у Одинцова — и она же в метро).

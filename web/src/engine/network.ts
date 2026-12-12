@@ -1,6 +1,8 @@
 // Сеть пригородного сообщения в форме, удобной для RAPTOR.
 // Сырые данные делает pipeline: python -m tuturu export (формат описан в pipeline/tuturu/export.py).
 
+import { distanceKm } from "./tracks";
+
 export type Category = "electric" | "electric_seat" | "swallow" | "swallow_seat";
 
 export type RawTrip = [
@@ -50,6 +52,12 @@ export interface Station {
   lat: number;
   lon: number;
   approximate: boolean;
+}
+
+/** Город, в котором несколько станций: ехать можно от любой. */
+export interface City {
+  name: string;
+  stations: number[];
 }
 
 export interface Trip {
@@ -219,12 +227,61 @@ export class Network {
     return { kop: value > 0 ? value : this.raw.fares?.min[cls] ?? 0, exact: false };
   }
 
+  /**
+   * Станция по названию или его началу. Полное совпадение важнее целого слова («Смоленск» — это
+   * «Смоленск Центральный», а не «Смоленское»), целое слово важнее его части. Среди равных — не сортировочная
+   * и не товарная, затем та, где останавливается больше поездов.
+   */
   stationByName(name: string): Station | undefined {
     const wanted = normalize(name);
-    return (
-      this.stations.find((s) => normalize(s.name) === wanted) ??
-      this.stations.find((s) => normalize(s.name).startsWith(wanted))
-    );
+    if (!wanted) return undefined;
+    let best: Station | undefined;
+    let bestRank: number[] = [];
+    for (const station of this.stations) {
+      const full = normalize(station.name);
+      if (!full.startsWith(wanted) || !this.patternsAtStop[station.id]!.length) continue;
+      const kind = full === wanted ? 2 : /[\p{L}\p{N}]/u.test(full[wanted.length]!) ? 0 : 1;
+      const passenger = FREIGHT.test(full) ? 0 : 1;
+      const rank = [kind, passenger, this.trainsAt(station.id)];
+      const diff = rank.map((r, i) => r - (bestRank[i] ?? -1)).find((d) => d !== 0) ?? 0;
+      if (diff > 0) [best, bestRank] = [station, rank];
+    }
+    return best;
+  }
+
+  /** Сколько поездов останавливается на станции (за дни, загруженные в эту сеть). */
+  private trainsAt(stop: number): number {
+    return this.patternsAtStop[stop]!.reduce((sum, p) => sum + this.patterns[p.pattern]!.trips.length, 0);
+  }
+
+  /**
+   * Города с несколькими станциями: «Москва» → все московские вокзалы. Город узнаём по станциям вида «Тула-1» или
+   * «Ярославль-Главный»; к нему относятся станции, чьё название начинается с города, не дальше CITY_RADIUS_KM
+   * от самой оживлённой. Если есть станция, названная просто именем города, группа не нужна.
+   */
+  cities(): City[] {
+    const active = this.stations
+      .filter((s) => this.patternsAtStop[s.id]!.length > 0)
+      .map((s) => ({ s, full: normalize(s.name) }));
+    const exact = new Set(active.map((a) => a.full));
+    const found = new Map<string, City>();
+    for (const { s, full } of active) {
+      const match = CITY_STATION.exec(full);
+      const key = match?.[1];
+      if (!key || NOT_A_CITY.test(key) || exact.has(key) || found.has(key)) continue;
+      const members = active.filter((a) => a.full.startsWith(`${key} `) && !FREIGHT.test(a.full)).map((a) => a.s);
+      if (members.length < 2) continue;
+      const main = members.reduce((a, b) => (this.trainsAt(b.id) > this.trainsAt(a.id) ? b : a));
+      const ids = members.filter((m) => distanceKm(m, main) <= CITY_RADIUS_KM).map((m) => m.id);
+      // Имя города — начало названия станции: нормализация не меняет длину слов, только разделители.
+      if (ids.length > 1) found.set(key, { name: s.name.slice(0, key.length), stations: ids });
+    }
+    return [...found.values()].sort((a, b) => a.name.localeCompare(b.name, "ru"));
+  }
+
+  cityByName(name: string): City | undefined {
+    const wanted = normalize(name);
+    return this.cities().find((c) => normalize(c.name) === wanted);
   }
 }
 
@@ -252,6 +309,11 @@ function notBefore(trip: Trip, previous: Trip): boolean {
   }
   return true;
 }
+
+const CITY_RADIUS_KM = 25;
+const FREIGHT = /(^|[^\p{L}])(сорт|товарн)/u;
+const CITY_STATION = /^(.+?) (?:\d+(?= |$)(?! км)|пасс|главн|центральн|сорт|товарн)/u;
+const NOT_A_CITY = /^(пл|платформа|пост|рзд|разъезд|о п|оп|бп|блокпост|блок пост)( |$)/;
 
 function normalize(name: string): string {
   return name.toLowerCase().replace(/ё/g, "е").replace(/[-–\s.]+/g, " ").trim();

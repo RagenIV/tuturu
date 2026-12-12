@@ -103,6 +103,13 @@ class Fetcher:
         self.db.commit()
         return text
 
+    def cached(self, url_prefix: str, method: str = "GET") -> list[str]:
+        """Все ответы из кэша, чей адрес начинается с url_prefix, от новых к старым. В сеть не ходит."""
+        key = f"{method} {url_prefix}"
+        rows = self.db.execute("SELECT body FROM responses WHERE key >= ? AND key < ? ORDER BY fetched_at DESC",
+                               (key, key + "\U0010ffff"))
+        return [zlib.decompress(body).decode("utf-8") for (body,) in rows]
+
     def _wait_turn(self) -> None:
         wait = 0.0
         if self._last_request is not None:

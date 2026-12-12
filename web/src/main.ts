@@ -58,8 +58,23 @@ async function main(): Promise<void> {
       option.value = label(s.id);
       datalist.append(option);
     });
-  const resolve = (text: string): number | undefined =>
-    names.get(text.trim().toLowerCase()) ?? net.stationByName(text)?.id;
+  // Города с несколькими станциями — первыми: «Москва» ищет сразу от всех вокзалов.
+  const cities = new Map(net.cities().map((c) => [`${c.name} (все станции)`, c]));
+  for (const name of [...cities.keys()].reverse()) {
+    const option = document.createElement("option");
+    option.value = name;
+    datalist.prepend(option);
+  }
+  const cityLabels = new Map([...cities].map(([text, c]) => [text.toLowerCase(), c]));
+  const resolve = (text: string): Place | undefined => {
+    const wanted = text.trim().toLowerCase();
+    const id = names.get(wanted);
+    if (id !== undefined) return { label: label(id), stations: [id] };
+    const city = cityLabels.get(wanted) ?? net.cityByName(text);
+    if (city) return { label: `${city.name} (все станции)`, stations: city.stations };
+    const station = net.stationByName(text);
+    return station && { label: label(station.id), stations: [station.id] };
+  };
 
   const dateField = field<HTMLInputElement>("date");
   if (!weekly) {
@@ -115,7 +130,13 @@ async function main(): Promise<void> {
       showMessage(`Не нашёл станцию «${from === undefined ? fromText : toText}». Выберите из подсказок или кликните по станции на карте.`);
       return;
     }
-    if (from === to) return showMessage("Станции отправления и назначения совпадают.");
+    // Название могло быть неполным: показываем в полях, какую станцию взяли.
+    field<HTMLInputElement>("from").value = from.label;
+    field<HTMLInputElement>("to").value = to.label;
+    // Из города на его же вокзал: выезжаем с остальных станций.
+    if (from.stations.length > 1) from.stations = from.stations.filter((id) => !to.stations.includes(id));
+    else to.stations = to.stations.filter((id) => !from.stations.includes(id));
+    if (!from.stations.length || !to.stations.length) return showMessage("Станции отправления и назначения совпадают.");
     saveSettings();
     const seq = ++searchSeq;
     if (planMode()) {
@@ -129,9 +150,9 @@ async function main(): Promise<void> {
     const dayNet = networkFor(date);
     const profile = readProfile();
     const started = performance.now();
-    const journeys = searchWindow(dayNet, [from], [to], parseClock(field<HTMLInputElement>("time").value),
+    const journeys = searchWindow(dayNet, from.stations, to.stations, parseClock(field<HTMLInputElement>("time").value),
       Number(field<HTMLSelectElement>("window").value) * 60, searchOptions(dayNet, profile));
-    const head = `${net.stations[from]!.name} → ${net.stations[to]!.name}, ${dayText(date)}: ` +
+    const head = `${from.label} → ${to.label}, ${dayText(date)}: ` +
       `вариантов ${journeys.length} · ${(performance.now() - started).toFixed(0)} мс`;
     renderResults(mapView, journeys.map((journey) => ({ date, net: dayNet, journey })), {
       head, profile, rate: readRate(), showDates: false,
@@ -141,7 +162,7 @@ async function main(): Promise<void> {
   }
 
   /** Без даты и часа: перебираем подходящие дни и выбираем, когда ехать. */
-  async function plan(from: number, to: number, seq: number): Promise<void> {
+  async function plan(from: Place, to: Place, seq: number): Promise<void> {
     const filter = field<HTMLSelectElement>("days").value as DayFilter;
     // Подбираем на ближайшую неделю: дальше расписание повторяется.
     const dates = planDates(firstDate, weekly ? addDays(firstDate, 6) : lastDate, filter);
@@ -160,11 +181,11 @@ async function main(): Promise<void> {
       await new Promise((resolve) => setTimeout(resolve, 0)); // дать странице отрисоваться
       if (seq !== searchSeq) return;
       const dayNet = networkFor(date);
-      found.push(...planDay(dayNet, { from: [from], to: [to], departFrom, departTo }, searchOptions(dayNet, profile)));
+      found.push(...planDay(dayNet, { from: from.stations, to: to.stations, departFrom, departTo }, searchOptions(dayNet, profile)));
       bar.style.width = `${((i + 1) / dates.length) * 100}%`;
     }
     const span = dates.length === 1 ? dayText(dates[0]!) : `${dayText(dates[0]!)} — ${dayText(dates[dates.length - 1]!)}`;
-    const head = `${net.stations[from]!.name} → ${net.stations[to]!.name}, ${span}` +
+    const head = `${from.label} → ${to.label}, ${span}` +
       `${filter === "any" ? "" : filter === "weekends" ? " (выходные)" : " (будни)"}: ` +
       `вариантов ${found.length} · ${((performance.now() - started) / 1000).toFixed(1)} с`;
     renderResults(mapView, found, {
@@ -229,6 +250,12 @@ function readProfile(): Profile {
     discounts[c] = Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : 0;
   }
   return { discounts };
+}
+
+/** Что выбрано в поле: одна станция или все станции города. */
+interface Place {
+  label: string;
+  stations: number[];
 }
 
 interface ResultsView {

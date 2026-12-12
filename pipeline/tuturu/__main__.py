@@ -13,7 +13,8 @@ from .crawl import STATION_API, Crawler, crawl_corridor, crawl_day
 from .fetch import BlockedError, Fetcher
 from .parse import parse_station_api
 from .fares import load_fares, load_trips, trip_class
-from .node import NodeCrawl, directory
+from .node import NodeCrawl, directory, patiently
+from .regions import seeds
 from .runs import build_runs
 from .weekly import WeeklyCrawl
 from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs, week_pairs
@@ -134,6 +135,33 @@ def cmd_node(args: argparse.Namespace) -> None:
         problems = crawl.check_pages(routes)
         if args.probe:
             print(f"Добавлено поездов по датам: {crawl.probe(routes, args.probe)}")
+    except BlockedError as error:
+        print(f"Остановлено: {error}. Скачанное сохранено в кэше — повторите запуск позже.")
+        sys.exit(2)
+    print(f"Сверка со страницами: групп {len(crawl.pages)}, расхождений {len(problems)}")
+    for line in problems:
+        print(f"  {line}")
+    print(f"Готово: {crawl.save(routes)}; запросов в сеть {fetcher.stats['network']}")
+
+
+def cmd_russia(args: argparse.Namespace) -> None:
+    """Базовая неделя всей России: от стартовых станций регионов по маршрутам поездов, пока сеть не кончится."""
+    fetcher = _fetcher(args)
+    connection = storage.connect(args.db)
+    log = lambda m: print(m, flush=True)  # noqa: E731
+    try:
+        core = seeds(fetcher, args.regions, lambda step: patiently(step, args.wait_hours, log=log), log)
+        if not args.regions:
+            core |= directory(fetcher)
+            for (code,) in connection.execute("SELECT code FROM stations"):
+                core.setdefault(code, "")  # уже собранное возьмётся из кэша
+        log(f"Стартовых станций: {len(core)}")
+        crawl = NodeCrawl(fetcher, connection, sorted(core), args.wait_hours, log,
+                          expand=True, base=args.base, weekly_age=args.weekly_days * 86400)
+        routes = crawl.run()
+        problems = crawl.check_pages(routes)
+        if args.probe:
+            log(f"Добавлено поездов по датам: {crawl.probe(routes, args.probe)}")
     except BlockedError as error:
         print(f"Остановлено: {error}. Скачанное сохранено в кэше — повторите запуск позже.")
         sys.exit(2)
@@ -390,6 +418,16 @@ def main(argv: list[str] | None = None) -> None:
     node.add_argument("--probe", nargs="*", type=date.fromisoformat, default=[],
                       help="даты, на которые спросить крупные конечные: поезда нового графика, которых нет в неделе")
     node.set_defaults(func=cmd_node)
+
+    russia = commands.add_parser("russia", help="базовая неделя всей России (Москва и уже скачанное — из кэша)")
+    russia.add_argument("--base", type=date.fromisoformat, required=True,
+                        help="сутки, к которым приводить расписания; при продолжении обхода — те же")
+    russia.add_argument("--regions", nargs="+", help="только эти регионы (поддомены tutu), для пробы")
+    russia.add_argument("--wait-hours", type=float, default=0, help="сколько часов ждать снятия капчи")
+    russia.add_argument("--weekly-days", type=float, default=30, help="сколько дней верить расписаниям из кэша")
+    russia.add_argument("--probe", nargs="*", type=date.fromisoformat, default=[],
+                        help="даты, на которые спросить крупные конечные (поезда нового графика)")
+    russia.set_defaults(func=cmd_russia)
 
     runs_cmd = commands.add_parser("runs", help="пересобрать рейсы по скачанным расписаниям станций")
     runs_cmd.add_argument("--date", type=date.fromisoformat, required=True, help="первый день")

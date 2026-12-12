@@ -2,13 +2,14 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from tuturu import db as storage
 from tuturu.export import export_network
-from tuturu.node import assemble, fill_carriers, is_closed, parse_direction, running_days
-from tuturu.parse import StationDeparture, StationTimetable
+from tuturu.node import align_day, assemble, city_stations, drop_nested, overlapping, page_times, fill_carriers, is_closed, parse_direction, running_days
+from tuturu.parse import StationDeparture, StationTimetable, TrainPage, TrainStop
 
 MSK = timezone(timedelta(hours=3))
 
@@ -47,6 +48,41 @@ class AssembleTest(unittest.TestCase):
         self.assertEqual(stops[2][1] - stops[0][1], timedelta(minutes=40))
         # 02:30 «суток пятницы» — это уже календарная суббота.
         self.assertEqual(routes["t"].weekdays, (6,))
+
+    def test_timetables_fetched_on_different_days(self):
+        later = station("B", ("t", "06:10", [1], "A", "B"), ("u", "02:10", [1], "A", "B"))
+        later = replace(later, departures=[replace(d, departure=d.departure + timedelta(days=3)) for d in later.departures])
+        base = date(2026, 12, 14)
+        aligned = [align_day(t, base) for t in (station("A", ("t", "06:00", [1], "A", "B"), ("u", "02:00", [1], "A", "B")), later)]
+        routes = assemble(aligned)
+        self.assertEqual([(c, t.day) for c, t in routes["t"].stops], [("A", 14), ("B", 14)])
+        self.assertEqual([(c, t.day) for c, t in routes["u"].stops], [("A", 15), ("B", 15)])
+
+    def test_train_split_into_variants(self):
+        routes = assemble([
+            station("A", ("full", "06:00", [1, 2], "A", "D")),
+            station("B", ("full", "06:20", [1, 2], "A", "D"), ("part", "06:20", [1, 2], "B", "D")),
+            station("C", ("part", "06:30", [1, 2], "B", "D")),
+            station("D", ("full", "06:40", [1, 2], "A", "D"), ("far", "16:40", [1, 2], "D", "E")),
+        ])
+        self.assertEqual(overlapping(routes), {"full", "part"})
+        routes["full"].stops.insert(2, routes["part"].stops[1])  # остановка со страницы поезда
+        self.assertEqual(set(drop_nested(routes, {"full", "part"})), {"full", "far"})
+
+    def test_whole_city_is_not_a_station(self):
+        routes = assemble([station("Город", ("t", "06:00", [], "Город-1", "B")),
+                           station("Город-1", ("t", "06:00", [], "Город-1", "B")),
+                           station("X", ("t", "06:05", [], "Город-1", "B")),
+                           station("B", ("t", "06:10", [], "Город-1", "B"))])
+        self.assertEqual(city_stations(routes, {"Город-1", "B"}), {"Город"})
+
+    def test_page_times_across_time_zones(self):
+        ural = timezone(timedelta(hours=5))
+        stops = [TrainStop(i, c, c, None, (t,), "") for i, (c, t) in enumerate ((("A", "23:50"), ("B", "02:10"), ("C", "00:30")))]
+        page = TrainPage("1", "A", "C", "", [], "", stops)
+        times = page_times(page, "B", datetime(2026, 12, 15, 2, 10, tzinfo=ural), {"B": ural, "C": MSK, "A": ural})
+        self.assertEqual([t.isoformat() for _, t in times],
+                         ["2026-12-14T23:50:00+05:00", "2026-12-15T02:10:00+05:00", "2026-12-15T00:30:00+03:00"])
 
     def test_incomplete_when_end_is_unknown(self):
         routes = assemble([station("A", ("t", "06:00", [], "A", "Z")), station("B", ("t", "06:10", [], "A", "Z"))])

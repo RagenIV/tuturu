@@ -16,8 +16,8 @@ import re
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, tzinfo
 from typing import Callable, Iterable
 
 from . import db as storage
@@ -27,7 +27,7 @@ from .parse import (
     EXCLUDED_TYPES, ParseError, StationDeparture, StationTimetable, TrainPage,
     parse_station_api, parse_train_page, trim_train_page,
 )
-from .timeline import AnchorError, absolute_times
+from .timeline import AnchorError
 from .weekly import WEEKLY_API, WEEKLY_MAX_AGE
 
 DIRECTION_PAGE = "https://www.tutu.ru/{n:02d}.php"
@@ -63,14 +63,14 @@ def patiently(step: Callable, wait_hours: float, pause: float = 30 * 60, log: Ca
 
 
 def fetch_weekly(fetcher: Fetcher, codes: Iterable[str], wait_hours: float = 0,
-                 log: Callable[[str], None] = print) -> dict[str, StationTimetable]:
+                 log: Callable[[str], None] = print, max_age: float = WEEKLY_MAX_AGE) -> dict[str, StationTimetable]:
     """Недельные расписания станций (API без даты)."""
     codes = list(codes)
     result: dict[str, StationTimetable] = {}
     for i, code in enumerate(codes, 1):
         try:
             text = patiently(lambda: fetcher.fetch(WEEKLY_API.format(code=code), method="POST",
-                                                   max_age=WEEKLY_MAX_AGE), wait_hours, log=log)
+                                                   max_age=max_age), wait_hours, log=log)
             result[code] = parse_station_api(text)
         except BlockedError:
             raise
@@ -150,6 +150,60 @@ def assemble(timetables: Iterable[StationTimetable]) -> dict[str, Route]:
     return routes
 
 
+def overlapping(routes: dict[str, Route]) -> set[str]:
+    """Поезда, у которых часть остановок могла достаться другой записи. Один поезд бывает у tutu в нескольких
+    вариантах с тем же номером (Калининград — Светлогорск и Зеленоградск — Светлогорск), а станция показывает
+    только один из них. Признак: тот же номер, общий день недели и общая станция почти в то же время (номера
+    повторяются по стране, поэтому одного номера мало)."""
+    by_number: dict[str, list[str]] = defaultdict(list)
+    for h, r in routes.items():
+        for number in r.info.number.split("/"):
+            by_number[number].append(h)
+    found = set()
+    for same in by_number.values():
+        for i, a in enumerate(same):
+            for b in same[i + 1:]:
+                x, y = routes[a], routes[b]
+                if not set(x.weekdays) & set(y.weekdays):
+                    continue
+                times = dict(x.stops)
+                if any(code in times and abs(times[code] - t) <= timedelta(minutes=30) for code, t in y.stops):
+                    found |= {a, b}
+    return found
+
+
+def drop_nested(routes: dict[str, Route], suspects: set[str]) -> dict[str, Route]:
+    """Убрать варианты, которые целиком входят в другой поезд с тем же номером: те же остановки в то же время."""
+    nested = set()
+    order = sorted(suspects & set(routes), key=lambda h: (-len(routes[h].stops), h))
+    for i, big in enumerate(order):
+        if big in nested:
+            continue
+        stops, numbers = set(routes[big].stops), set(routes[big].info.number.split("/"))
+        for small in order[i + 1:]:
+            r = routes[small]
+            if (small not in nested and numbers & set(r.info.number.split("/")) and set(r.stops) <= stops
+                    and set(r.weekdays) <= set(routes[big].weekdays)):
+                nested.add(small)
+    return {h: r for h, r in routes.items() if h not in nested}
+
+
+def city_stations(routes: dict[str, Route], real: set[str]) -> set[str]:
+    """«Станции», которые на самом деле город целиком («Калининград» рядом с «Калининград Пасс Южный»): каждый поезд
+    стоит там в ту же минуту, что и на настоящей станции. real — станции, которые видели на страницах поездов."""
+    total: Counter = Counter()
+    doubled: Counter = Counter()
+    for r in routes.values():
+        at = defaultdict(set)
+        for code, t in r.stops:
+            at[t].add(code)
+        for code, t in r.stops:
+            if code not in real:
+                total[code] += 1
+                doubled[code] += bool(at[t] & real)
+    return {code for code, n in total.items() if doubled[code] >= 0.9 * n}
+
+
 def running_days(route: Route, limit: int = 3) -> list[date]:
     """Ближайшие даты, когда поезд ходит: на странице за другой день расписания нет."""
     start = route.stops[0][1].date()
@@ -177,29 +231,78 @@ def page_stops(page: TrainPage) -> list[tuple[str, str]]:
     return [(s.station_code, s.times[-1]) for s in page.stops if s.stops]
 
 
+def align_day(timetable: StationTimetable, base: date) -> StationTimetable:
+    """Перенести недельное расписание на сутки base. В ответе стоит дата запроса, а обход страны идёт несколько
+    дней: без переноса остановки одного поезда разошлись бы по разным датам."""
+    if not timetable.departures:
+        return timetable
+    # Сутки ответа — с 03:00; редкие отправления чуть раньше трёх не должны сдвинуть всю станцию.
+    days = Counter((d.departure - timedelta(hours=3)).date() for d in timetable.departures)
+    shift = timedelta(days=(base - days.most_common(1)[0][0]).days)
+    return replace(timetable, departures=[replace(d, departure=d.departure + shift) for d in timetable.departures])
+
+
+def page_times(page: TrainPage, anchor: str, moment: datetime, zones: dict[str, tzinfo]) -> list[tuple[str, datetime]]:
+    """Остановки со страницы поезда с полными датами, отсчитанными от известного отправления со станции anchor.
+    На странице — местное время каждой станции; zones — часовые пояса станций."""
+    stops = [(s.station_code, s.times[-1]) for s in page.stops if s.times]
+    near = [i for i, (code, _) in enumerate(stops) if code == anchor]
+    if not near:
+        raise AnchorError(f"станции {anchor} нет среди остановок поезда")
+
+    def at(i: int, reference: datetime, nearest: bool = False, back: bool = False) -> datetime:
+        """Время остановки i: ближайшее к reference, первое не раньше или последнее не позже него."""
+        hh, mm = map(int, stops[i][1].split(":"))
+        zone = zones.get(stops[i][0], moment.tzinfo)
+        local = reference.astimezone(zone).replace(hour=hh, minute=mm, second=0, microsecond=0)
+        days = [local + timedelta(days=d) for d in (-1, 0, 1)]
+        if nearest:
+            return min(days, key=lambda t: abs(t - reference))
+        return max(t for t in days if t <= reference) if back else min(t for t in days if t >= reference)
+
+    start = min(near, key=lambda i: abs(at(i, moment, nearest=True) - moment))
+    result = {start: at(start, moment, nearest=True)}
+    for i in range(start + 1, len(stops)):
+        result[i] = at(i, result[i - 1])
+    for i in range(start - 1, -1, -1):
+        result[i] = at(i, result[i + 1], back=True)
+    return [(stops[i][0], result[i]) for i in range(len(stops))]
+
+
 @dataclass
 class NodeCrawl:
-    """Обход узла. Сеть — все поезда, которые останавливаются хотя бы на одной станции из core."""
+    """Обход узла. Сеть — все поезда, которые останавливаются хотя бы на одной станции из core.
+
+    С expand=True сеть не ограничена: найденные станции тоже дают новые поезда, и обход идёт, пока есть куда.
+    """
     fetcher: Fetcher
     db: sqlite3.Connection
     core: list[str]
     wait_hours: float = 0
     log: Callable[[str], None] = print
+    expand: bool = False
+    base: date | None = None                # к каким суткам приводить расписания, скачанные в разные дни
+    weekly_age: float = WEEKLY_MAX_AGE      # насколько старым расписаниям станций из кэша верить, секунд
 
     def run(self) -> dict[str, Route]:
         self.pages: dict[tuple, TrainPage] = {}
         self.names: dict[str, str] = {}
+        self.own_pages: dict[str, TrainPage | None] = {}  # страницы поездов, чьи остановки берём с них (_refine)
+        self.zones: dict[str, tzinfo] = {}
         timetables = self._timetables(self.core)
         core = set(self.core)
         while True:
             routes = {h: r for h, r in assemble(timetables.values()).items()
-                      if any(code in core for code, _ in r.stops)}
+                      if self.expand or any(code in core for code, _ in r.stops)}
             self._group_pages(routes)
             # Станции, которых нет в справочнике: концы маршрутов и остановки со страниц.
             wanted = {code for p in self.pages.values() for code, _ in page_stops(p)}
             for r in routes.values():
                 wanted |= {r.info.route_from_code, r.info.route_to_code}
             missing = sorted(wanted - set(timetables))
+            if not missing and self.expand:
+                routes = self._refine(routes, wanted)
+                missing = sorted({code for r in routes.values() for code, _ in r.stops} - set(timetables))
             if not missing:
                 return routes
             self.log(f"Поездов {len(routes)}; станций не из справочника: {len(missing)}")
@@ -209,9 +312,13 @@ class NodeCrawl:
             timetables |= found
 
     def _timetables(self, codes: list[str]) -> dict[str, StationTimetable]:
-        found = fetch_weekly(self.fetcher, codes, self.wait_hours, self.log)
+        found = fetch_weekly(self.fetcher, codes, self.wait_hours, self.log, self.weekly_age)
+        if self.base:
+            found = {code: align_day(t, self.base) for code, t in found.items()}
         for t in found.values():
             self.names[t.code] = t.name
+            if t.departures:
+                self.zones[t.code] = t.departures[0].departure.tzinfo
         return found
 
     def _group_pages(self, routes: dict[str, Route]) -> None:
@@ -224,22 +331,58 @@ class NodeCrawl:
                     longest[r.group] = h
         self.log(f"Поездов {len(routes)}; страниц поездов нужно: {len(longest)}")
         for i, (group, h) in enumerate(longest.items(), 1):
-            error = None
-            for day in running_days(routes[h]):
-                url = TRAIN_PAGE.format(hash=h, date=day.strftime("%d.%m.%Y"))
-                try:
-                    self.pages[group] = parse_train_page(patiently(
-                        lambda: self.fetcher.fetch(url, trim=trim_train_page), self.wait_hours, log=self.log))
-                    break
-                except BlockedError:
-                    raise
-                except (FetchError, ParseError) as e:
-                    error = e
-            else:
-                self.log(f"  ! поезд {routes[h].info.number} ({h}): {error}")
-                continue
+            page = self._cached_page(h) or self._fetch_page(routes[h])
+            if page:
+                self.pages[group] = page
             if i % 20 == 0 or i == len(longest):
                 self.log(f"  страница {i}/{len(longest)}; запросов в сеть {self.fetcher.stats['network']}")
+
+    def _refine(self, routes: dict[str, Route], real: set[str]) -> dict[str, Route]:
+        """Исправить то, что по расписаниям станций не собрать: убрать города-«станции», а остановки поездов,
+        разбитых на варианты или без конца маршрута, взять со страниц этих поездов."""
+        cities = city_stations(routes, real)
+        if cities:
+            self.log(f"Город вместо станции: {', '.join(sorted(self.names.get(c, c) for c in cities))}")
+        routes = {h: replace(r, stops=[s for s in r.stops if s[0] not in cities]) for h, r in routes.items()}
+        routes = {h: r for h, r in routes.items() if r.stops}
+        suspects = overlapping(routes) | {h for h, r in routes.items() if not r.complete}
+        self.log(f"Поездов, которым нужна своя страница: {len(suspects)}")
+        for i, h in enumerate(sorted(suspects), 1):
+            route = routes[h]
+            if h not in self.own_pages:
+                self.own_pages[h] = self._cached_page(h) or self._fetch_page(route)
+            if self.own_pages[h]:
+                try:
+                    routes[h] = replace(route, stops=page_times(self.own_pages[h], *route.stops[0], self.zones))
+                except AnchorError as error:
+                    self.log(f"  ! поезд {route.info.number} ({h}): {error}")
+            if i % 50 == 0 or i == len(suspects):
+                self.log(f"  своя страница {i}/{len(suspects)}; запросов в сеть {self.fetcher.stats['network']}")
+        return drop_nested(routes, suspects)
+
+    def _fetch_page(self, route: Route) -> TrainPage | None:
+        """Страница поезда на ближайший день, когда он ходит."""
+        error = None
+        for day in running_days(route):
+            url = TRAIN_PAGE.format(hash=route.info.train_hash, date=day.strftime("%d.%m.%Y"))
+            try:
+                return parse_train_page(patiently(
+                    lambda: self.fetcher.fetch(url, trim=trim_train_page), self.wait_hours, log=self.log))
+            except BlockedError:
+                raise
+            except (FetchError, ParseError) as e:
+                error = e
+        self.log(f"  ! поезд {route.info.number} ({route.info.train_hash}): {error}")
+        return None
+
+    def _cached_page(self, train_hash: str) -> TrainPage | None:
+        """Страница поезда, скачанная раньше на любую дату: перевозчик и остановки от даты не зависят."""
+        for text in self.fetcher.cached(TRAIN_PAGE.split("{hash}")[0] + f"{train_hash}&"):
+            try:
+                return parse_train_page(text)
+            except ParseError:
+                continue
+        return None
 
     def probe(self, routes: dict[str, Route], days: list[date], min_trains: int = 20) -> int:
         """Поезда, которых недельное расписание ещё не знает (например, нового графика в декабре): спросить
@@ -274,14 +417,12 @@ class NodeCrawl:
         try:
             page = parse_train_page(patiently(
                 lambda: self.fetcher.fetch(url, trim=trim_train_page), self.wait_hours, log=self.log))
-            times = absolute_times(page.stops, code, d.departure)
+            stops = page_times(page, code, d.departure, self.zones)
         except BlockedError:
             raise
         except (FetchError, ParseError, AnchorError) as error:
             self.log(f"  ! поезд {d.number} ({d.train_hash}): {error}")
             return None
-        stops = [(s.station_code, (dep or arr).replace(second=0, microsecond=0))
-                 for s, (arr, dep) in zip(page.stops, times) if dep or arr]
         route = Route(d, stops)
         self.pages.setdefault(route.group, page)
         return route
@@ -289,9 +430,14 @@ class NodeCrawl:
     def check_pages(self, routes: dict[str, Route]) -> list[str]:
         """Сверить собранные поезда со скачанными страницами: остановки и время."""
         problems = []
+        whole: dict[str, list[tuple]] = defaultdict(list)
+        for r in routes.values():
+            whole[r.info.number].append((r.group, {(c, f"{t:%H:%M}") for c, t in r.stops}))
         for group, page in self.pages.items():
             same = [r for r in routes.values() if r.group == group]
             theirs = page_stops(page)
+            if not same or any(g != group and set(theirs) <= stops for g, stops in whole[page.number]):
+                continue  # вариант маршрута целиком вошёл в другой поезд
             if not any([(c, f"{t:%H:%M}") for c, t in r.stops] == theirs for r in same):
                 best = max(same, key=lambda r: len(set(r.stops and [c for c, _ in r.stops]) & {c for c, _ in theirs}))
                 mine = [c for c, _ in best.stops]

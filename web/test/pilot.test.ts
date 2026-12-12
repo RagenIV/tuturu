@@ -12,6 +12,34 @@ const available = existsSync(file);
 describe.skipIf(!available)("реальная сеть: случайные запросы", () => {
   const net = available ? new Network(JSON.parse(readFileSync(file, "utf-8")) as RawNetwork) : undefined!;
 
+  it("по неполному названию берёт главную станцию", () => {
+    for (const [text, name] of [
+      ["Смоленск", "Смоленск Центральный"], ["смоленск-сорт", "Смоленск-Сорт."], ["Минск", "Минск-Пасс."],
+      ["Нижний Новгород", "Нижний Новгород Моск."], ["Тверь", "Тверь"], ["Дмитров", "Дмитров"], ["орел", "Орёл"],
+    ]) expect(net.stationByName(text!)?.name).toBe(name);
+    expect(net.stationByName(" ")).toBeUndefined();
+    expect(net.stationByName("Нет такой")).toBeUndefined();
+  });
+
+  it("«Москва» — это все вокзалы города, а посторонние станции туда не попадают", () => {
+    const names = (city: string) => net.cityByName(city)?.stations.map((id) => net.stations[id]!.name) ?? [];
+    expect(names("Москва")).toEqual(expect.arrayContaining(
+      ["Москва Ленинградская", "Москва Киевская", "Москва Казанская", "Москва Ярославская", "Москва Павелецкая"]));
+    expect(names("санкт-петербург")).toHaveLength(3);
+    expect(names("Тверь")).toEqual([]);
+    const from = net.cityByName("Москва")!.stations, to = [net.stationByName("Тула-1-Курская")!.id];
+    const all = searchWindow(net, from, to, 6 * 60, 6 * 60);
+    expect(all.length).toBeGreaterThan(0);
+    // Поиск от города не хуже поиска от любого отдельного вокзала. Варианты через другой вокзал города не сравниваем:
+    // «доехать до него и ждать поезда, который уходит после конца окна» от города в целом смысла не имеет.
+    for (const one of from) {
+      for (const j of searchWindow(net, [one], to, 6 * 60, 6 * 60)) {
+        if (j.legs.slice(1).some((l) => from.includes(l.from))) continue;
+        expect(all.some((a) => a.departure >= j.departure && a.arrival <= j.arrival && a.transfers <= j.transfers)).toBe(true);
+      }
+    }
+  }, 60_000);
+
   it("каждый найденный маршрут физически выполним", () => {
     let seed = 42;
     const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);

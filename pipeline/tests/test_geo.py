@@ -90,6 +90,14 @@ class MatchTest(unittest.TestCase):
         too_fast = {("a", "b"): 60.0, ("b", "c"): 60.0}
         self.assertNotIn("b", match_stations(names, adjacency, stations, reach_km=too_fast))
 
+    def test_similar_name_nearby_beats_exact_namesake_far_away(self):
+        names = {"a": "Альфа", "b": "Тасино", "c": "Гамма", "d": "Славск-Новый"}
+        adjacency = {"a": {"b"}, "b": {"a", "c"}, "c": {"b", "d"}, "d": {"c"}}
+        stations = [osm(1, "Альфа", 55.0, 40.0), osm(2, "Тасин", 55.05, 40.0), osm(3, "Гамма", 55.1, 40.0),
+                    osm(4, "Тасино", 55.4, 83.7), osm(5, "Славск", 55.15, 40.0)]
+        result = match_stations(names, adjacency, stations)
+        self.assertEqual((result["b"].osm_id, result["d"].osm_id), (2, 5))
+
     def test_misplaced_station_is_found_across_unknown_stops(self):
         matches = {c: Match(c, lat, 34.0, "unique") for c, lat in [("a", 57.0), ("b", 57.1), ("d", 50.0)]}
         trains = [[("a", 0), ("b", 10), ("нет координат", 15), ("d", 60)]]
