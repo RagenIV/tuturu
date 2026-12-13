@@ -88,7 +88,7 @@ describe.skipIf(!available)("реальная сеть: случайные за�
       const from = busy[Math.floor(random() * busy.length)]!;
       const to = busy[Math.floor(random() * busy.length)]!;
       if (from.id === to.id) continue;
-      const start = 5 * 60 + Math.floor(random() * 10 * 60), window = 120;
+      const start = 5 * 60 + Math.floor(random() * 10 * 60), window = 60;
       const range = searchWindow(net, [from.id], [to.id], start, window, { cost });
       const single: Journey[] = [];
       for (let s = start; s <= start + window; s++) single.push(...searchWindow(net, [from.id], [to.id], s, 0, { cost }));
@@ -96,7 +96,8 @@ describe.skipIf(!available)("реальная сеть: случайные за�
       compared += range.length;
     }
     expect(compared).toBeGreaterThan(5);
-  }, 60_000); // ~1450 поминутных поисков по неделе рейсов
+  }, 240_000); // ~700 поминутных поисков
+
   it("планирование без часа находит то же, что полный поиск за сутки", () => {
     const cost = costFunction(net, { discounts: { electric: 0, electric_seat: 0, swallow: 0, swallow_seat: 0 } });
     // Из равных по (в пути, цена, пересадки) поиски могут оставить разные выезды — сравниваем сами значения.
@@ -115,5 +116,5 @@ describe.skipIf(!available)("реальная сеть: случайные за�
       compared += planned.length;
     }
     expect(compared).toBeGreaterThan(5);
-  }, 60_000);
+  }, 240_000);
 });

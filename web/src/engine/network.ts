@@ -76,11 +76,12 @@ export interface Trip {
   /** Время по позициям шаблона, минуты от полуночи дня поиска (по Москве). */
   arr: Int32Array;
   dep: Int32Array;
-  /** Кэш цен участков, общий у поездов с одинаковыми шаблоном и тарифом (см. Network.fare). */
-  fares?: (Fare | null | undefined)[];
 }
 
-/** Маршрутный шаблон: поезда с одинаковой последовательностью остановок, которые не обгоняют друг друга. */
+/**
+ * Маршрутный шаблон: поезда с одинаковыми остановками, видом и тарифом, которые не обгоняют друг друга. Поэтому
+ * из шаблона всегда достаточно рассматривать ближайший поезд: следующий и приедет позже, и стоит столько же.
+ */
 export interface Pattern {
   id: number;
   stops: Int32Array;
@@ -106,13 +107,15 @@ export class Network {
   readonly footpaths: Footpath[][];
   /** Для каждой станции: в каких шаблонах она есть и на какой позиции. */
   readonly patternsAtStop: { pattern: number; pos: number }[][];
-  private readonly fareByPair = new Map<string, number>();
+  private readonly fareByPair = new Map<number, number>();
+  /** Номера тарифных классов и кодов станций — из них складывается ключ пары в fareByPair. */
+  private readonly classIds = new Map<string, number>();
+  private readonly codeIds = new Map<string, number>();
   /**
-   * Кэш цен участков: поиск спрашивает цену миллион раз, а различных участков — тысячи. Ключ — шаблон
-   * и тариф поезда (класс и концы маршрута); значение — цены по (посадка × длина шаблона + высадка), null — неизвестна.
-   * Таблица привязывается к поезду (trip.fares), чтобы не собирать ключ на каждый вопрос.
+   * Цены участков по шаблонам: поиск спрашивает цену миллион раз, а различных участков — тысячи. У поездов шаблона
+   * тариф общий, поэтому цена зависит только от позиций (посадка × длина шаблона + высадка); null — неизвестна.
    */
-  private readonly fareCache = new Map<string, (Fare | null | undefined)[]>();
+  private readonly fareCache: (Fare | null | undefined)[][] = [];
 
   /** categories — какие виды поездов брать; остальных для поиска как будто нет. По умолчанию все. */
   constructor(readonly raw: RawNetwork, date?: string, private readonly categories?: ReadonlySet<Category>) {
@@ -125,7 +128,7 @@ export class Network {
       this.footpaths[a]!.push({ to: b, minutes, meters });
       this.footpaths[b]!.push({ to: a, minutes, meters });
     }
-    for (const [cls, a, b, kop] of raw.fares?.pairs ?? []) this.fareByPair.set(pairKey(cls, a, b), kop);
+    for (const [cls, a, b, kop] of raw.fares?.pairs ?? []) this.fareByPair.set(this.pairKey(cls, a, b), kop);
     this.buildPatterns();
     this.patternsAtStop = this.stations.map(() => []);
     for (const pattern of this.patterns) {
@@ -134,13 +137,14 @@ export class Network {
   }
 
   private buildPatterns(): void {
-    const groups = new Map<string, Trip[]>();
+    const groups = new Map<string, { stops: Int32Array; trips: Trip[] }>();
     const start = this.raw.meta.calendarStart;
     const dayIndex = start ? daysBetween(start, this.date) : 0;
     const weekly = this.raw.meta.repeatWeekly === true;
     const bit = (day: number) => (weekly ? (((dayIndex + day) % 7) + 7) % 7 : dayIndex + day);
     this.raw.trips.forEach(([number, category, carrier, stops, priceClass, fareFrom, fareTo, days]) => {
       if (this.categories && !this.categories.has(category)) return;
+      const stopsKey = stops.map(([s]) => s).join(",");
       for (const day of DAY_OFFSETS) {
         if (days === undefined ? day !== 0 : !runsOn(days, bit(day))) continue;
         const shift = day * 1440;
@@ -155,15 +159,14 @@ export class Network {
           priceClass: priceClass ?? undefined, fareFrom, fareTo,
         };
         this.trips.push(trip);
-        const key = stops.map(([s]) => s).join(",");
-        const group = groups.get(key) ?? [];
-        group.push(trip);
-        groups.set(key, group);
+        const key = `${stopsKey}|${category}|${priceClass}|${fareFrom}|${fareTo}`;
+        let group = groups.get(key);
+        if (!group) groups.set(key, (group = { stops: Int32Array.from(stops, ([s]) => s), trips: [] }));
+        group.trips.push(trip);
       }
     });
 
-    for (const [key, group] of groups) {
-      const stops = Int32Array.from(key.split(",").map(Number));
+    for (const { stops, trips: group } of groups.values()) {
       group.sort((a, b) => a.dep[0]! - b.dep[0]!);
       // Раскладываем поезда по шаблонам без обгонов: каждый следующий поезд
       // должен быть не раньше предыдущего на всех остановках.
@@ -181,8 +184,13 @@ export class Network {
     }
   }
 
+  private pairKey(cls: string, a: string, b: string): number {
+    const x = idOf(this.codeIds, a), y = idOf(this.codeIds, b);
+    return (idOf(this.classIds, cls) * MAX_CODES + Math.min(x, y)) * MAX_CODES + Math.max(x, y);
+  }
+
   private pairFare(cls: string, a: string, b: string): number | undefined {
-    return a === b ? 0 : this.fareByPair.get(pairKey(cls, a, b));
+    return a === b ? 0 : this.fareByPair.get(this.pairKey(cls, a, b));
   }
 
   /**
@@ -193,13 +201,7 @@ export class Network {
   fare(trip: Trip, boardPos: number, alightPos: number): Fare | undefined {
     if (!trip.priceClass) return undefined;
     const n = this.patterns[trip.pattern]!.stops.length;
-    let cache = trip.fares;
-    if (!cache) {
-      const key = `${trip.pattern}|${trip.priceClass}|${trip.fareFrom}|${trip.fareTo}`;
-      cache = this.fareCache.get(key);
-      if (!cache) this.fareCache.set(key, (cache = new Array(n * n)));
-      trip.fares = cache;
-    }
+    const cache = (this.fareCache[trip.pattern] ??= new Array(n * n));
     let value = cache[boardPos * n + alightPos];
     if (value === undefined) value = cache[boardPos * n + alightPos] = this.computeFare(trip, boardPos, alightPos) ?? null;
     return value ?? undefined;
@@ -212,7 +214,8 @@ export class Network {
     const a = this.stations[stops[boardPos]!]!.code;
     const b = this.stations[stops[alightPos]!]!.code;
     const exact = this.pairFare(cls, a, b);
-    if (exact !== undefined) return { kop: exact, exact: true };
+    // У скорых Ласточек цена меняется со спросом, собрана самая низкая — это не точная цена.
+    if (exact !== undefined) return { kop: exact, exact: cls !== "swallow" };
     const o = trip.fareFrom, d = trip.fareTo;
     if (!o || !d) return undefined;
     let ob = this.pairFare(cls, o, b);
@@ -301,8 +304,14 @@ export function addDays(date: string, n: number): string {
   return new Date(Date.parse(`${date}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
 }
 
-function pairKey(cls: string, a: string, b: string): string {
-  return a < b ? `${cls}|${a}|${b}` : `${cls}|${b}|${a}`;
+/** Больше, чем кодов станций может встретиться: ключ пары остаётся точным целым числом. */
+const MAX_CODES = 1 << 20;
+
+/** Порядковый номер строки; новой даёт следующий. */
+function idOf(ids: Map<string, number>, text: string): number {
+  let id = ids.get(text);
+  if (id === undefined) ids.set(text, (id = ids.size));
+  return id;
 }
 
 function notBefore(trip: Trip, previous: Trip): boolean {

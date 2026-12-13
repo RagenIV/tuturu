@@ -115,6 +115,47 @@ describe("RAPTOR", () => {
     expect(found.map((j) => j.legs[0]!.kind === "train" && j.legs[0]!.trip.number)).toEqual(["late"]);
   });
 
+  it("с порогом экономии отбрасывает варианты, которые дешевле, но намного дольше", () => {
+    const net = network([
+      ["slow", "electric", "", [[A, null, t(8)], [D, t(18), null]]],
+      ["mid", "electric", "", [[A, null, t(8)], [D, t(11), null]]],
+      ["fast", "swallow", "", [[A, null, t(8)], [D, t(9), null]]],
+    ]);
+    const prices: Record<string, number> = { slow: 70_000, mid: 80_000, fast: 100_000 };
+    const cost: CostFn = (trip) => prices[trip.number]!;
+    const numbers = (options: object) => searchWindow(net, [A], [D], t(7), 120, { cost, ...options })
+      .map((j) => (j.legs[0]!.kind === "train" ? j.legs[0]!.trip.number : "")).sort();
+    expect(numbers({})).toEqual(["fast", "mid", "slow"]);
+    // mid экономит 200 ₽ за 2 лишних часа, slow — 300 ₽ за 9.
+    expect(numbers({ minKopPerHour: 5000 })).toEqual(["fast", "mid"]);
+    const all = searchWindow(net, [A], [D], t(7), 120, { cost });
+    expect(pickBest(all, 300)!.cheapest.cost).toBe(70_000);
+    expect(pickBest(all, 300, 5000)!.cheapest.cost).toBe(80_000);
+  });
+
+  it("не пропускает более дешёвый поезд, который идёт теми же остановками следом за дорогим", () => {
+    const net = network([
+      ["dear", "swallow", "", [[A, null, t(8)], [D, t(9), null]], "swallow"],
+      ["cheap", "electric", "", [[A, null, t(8, 10)], [D, t(9, 10), null]], "simple"],
+      ["in", "electric", "", [[B, null, t(7)], [A, t(7, 30), null]], "simple"],
+    ]);
+    const cost: CostFn = (trip) => (trip.number === "dear" ? 90_000 : 10_000);
+    expect(searchWindow(net, [B], [D], t(7), 30, { cost }).map((j) => j.cost).sort((a, b) => a - b)).toEqual([20_000, 100_000]);
+  });
+
+  it("приехавший поездом может пойти дальше пешком, даже если на станцию можно прийти и раньше", () => {
+    // До C можно дойти пешком от B к 8:20, но две прогулки подряд запрещены: к E ведёт только поезд до C.
+    const net = network(
+      [
+        ["1", "electric", "", [[A, null, t(8)], [B, t(8, 10), t(8, 11)], [C, t(8, 25), null]]],
+        ["2", "electric", "", [[E, null, t(8, 40)], [D, t(9), null]]],
+      ],
+      [[B, C, 5, 300], [C, E, 5, 300]],
+    );
+    const found = searchWindow(net, [A], [D], t(7), 120);
+    expect(found.map((j) => j.legs.map((l) => l.kind))).toEqual([["train", "walk", "train"]]);
+  });
+
   it("не путает поезда, когда один обгоняет другой", () => {
     const net = network([
       ["local", "electric", "", [[A, null, t(8)], [B, t(8, 30), t(8, 31)], [C, t(9, 30), null]]],

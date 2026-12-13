@@ -8,6 +8,11 @@ import { costFunction, journeyPrice, legPrice, priceText, rub, type Profile } fr
 
 const SETTINGS_KEY = "tuturu.settings.v2";
 const DEFAULT_RUB_PER_HOUR = 300;
+/**
+ * Дешёвый, но долгий вариант показываем, только если каждый лишний час экономит хотя бы столько рублей.
+ * Иначе «самым дешёвым» становится поездка на двое суток дольше ради двухсот рублей.
+ */
+const MIN_RUB_PER_EXTRA_HOUR = 50;
 const CATEGORIES: Category[] = ["electric", "electric_seat", "swallow", "swallow_seat"];
 // Льготник по умолчанию едет бесплатно везде. Для мест и Ласточек льгота зависит от региона и вида льготы
 // (см. «Открытые вопросы» в PLAN.md) — если у вас иначе, снимите галочку и впишите свои скидки.
@@ -215,12 +220,18 @@ async function main(): Promise<void> {
       minTransferMinutes: field<HTMLInputElement>("autoBuffer").checked
         ? DEFAULT_TRANSFER_MINUTES : Number(field<HTMLInputElement>("buffer").value),
       cost: costFunction(dayNet, profile),
+      minKopPerHour: minKopPerHour(readRate()),
     };
   }
 }
 
 function readRate(): number {
   return Number(field<HTMLInputElement>("rubPerHour").value) || DEFAULT_RUB_PER_HOUR;
+}
+
+/** Порог экономии не выше оценки часа самим пользователем: иначе мог бы пропасть оптимальный вариант. */
+function minKopPerHour(rate: number): number {
+  return 100 * Math.min(MIN_RUB_PER_EXTRA_HOUR, rate);
 }
 
 /** Виды поездов, которые можно использовать. */
@@ -303,7 +314,7 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
   const { profile, rate } = view;
   const journeys = items.map((i) => i.journey);
   const itemOf = new Map(items.map((i) => [i.journey, i]));
-  const { fastest, cheapest, optimal } = pickBest(journeys, rate)!;
+  const { fastest, cheapest, optimal } = pickBest(journeys, rate, minKopPerHour(rate))!;
   const anyCost = journeys.some((j) => j.cost > 0);
   const badgesOf = (j: Journey): [string, string][] => {
     const badges: [string, string][] = [];
@@ -360,7 +371,8 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
   if (anyCost) {
     const note = document.createElement("p");
     note.className = "summary-line";
-    note.textContent = `Оптимальный — меньше всего «цена + ${rate} ₽ за каждый час в пути».`;
+    note.textContent = `Оптимальный — меньше всего «цена + ${rate} ₽ за каждый час в пути». ` +
+      `Варианты, которые экономят меньше ${minKopPerHour(rate) / 100} ₽ за каждый лишний час, не показаны.`;
     results.append(note);
   }
   if (view.perDay) {
@@ -374,7 +386,7 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
     summary.textContent = `Лучшее в каждый день: ${byDay.size}`;
     days.append(summary);
     for (const date of [...byDay.keys()].sort()) {
-      const best = pickBest(byDay.get(date)!, rate)!;
+      const best = pickBest(byDay.get(date)!, rate, minKopPerHour(rate))!;
       days.append(makeCard(anyCost ? best.optimal : best.fastest, false));
     }
     results.append(days);

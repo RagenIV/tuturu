@@ -44,14 +44,15 @@ export function planDay(net: Network, query: PlanQuery, options: SearchOptions =
   const from = Math.max(0, query.departFrom), to = Math.min(1440, query.departTo);
   if (to < from) return [];
   const journeys = searchWindow(net, query.from, query.to, from, to - from, { ...options, byDuration: true });
-  return paretoByDuration(journeys.filter((j) => j.departure <= to)).map((journey) => ({ date: net.date, net, journey }));
+  return paretoByDuration(journeys.filter((j) => j.departure <= to), options.minKopPerHour).map((journey) => ({ date: net.date, net, journey }));
 }
 
-export function paretoByDuration(journeys: Journey[]): Journey[] {
+export function paretoByDuration(journeys: Journey[], minKopPerHour = 0): Journey[] {
+  const score = (j: Journey) => j.cost + (minKopPerHour / 60) * j.duration;
   const sorted = [...journeys].sort((a, b) => a.duration - b.duration || a.cost - b.cost || a.transfers - b.transfers || a.departure - b.departure);
   const kept: Journey[] = [];
   for (const j of sorted) {
-    if (!kept.some((k) => k.duration <= j.duration && k.cost <= j.cost && k.transfers <= j.transfers)) kept.push(j);
+    if (!kept.some((k) => k.duration <= j.duration && score(k) <= score(j) && k.transfers <= j.transfers)) kept.push(j);
   }
   return kept;
 }
