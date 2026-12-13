@@ -15,7 +15,7 @@ from typing import Callable
 
 USER_AGENT = "tuturu-crawler/0.1 (personal non-commercial research)"
 RETRY_STATUSES = {429, 500, 502, 503, 504}
-OUTAGE_PAUSE = 300.0  # пока нет связи, пробуем раз в 5 минут
+OUTAGE_PAUSE = 60.0  # пока связи нет, пробуем раз в минуту: она возвращается короткими окнами
 
 
 class FetchError(Exception):

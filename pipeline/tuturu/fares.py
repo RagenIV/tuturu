@@ -33,6 +33,12 @@ PRICE_CLASS = {
 # Дальние поезда tutu иногда показывает и в пригородном поиске — это не наш транспорт.
 EXCLUDED_VEHICLES = {"sapsan", "distant", "twoStorey", "aeroexpress"}
 
+# У скорых Ласточек с местами (№ 7xx) цена своя у каждого поезда и меняется со спросом: на одном участке бывает
+# и 647, и 5296 ₽. Для обычной недели берём самую низкую — «от».
+DYNAMIC_CLASSES = {"swallow"}
+# Дороже 3000 ₽ обычная электричка не бывает: у tutu встречаются ошибочные 16 930 ₽.
+MAX_SIMPLE_KOP = 300_000
+
 # Если номер поезда не нашёлся в ценах — класс по типу поезда tutu (см. parse.TRAIN_TYPES).
 CLASS_BY_TYPE = {1: "simple", 12: "simple", 21: "simple", 16: "simple", 17: "simple",
                  18: "simple", 19: "simple", 20: "simple", 22: "simple", 10: "simple",
@@ -100,12 +106,12 @@ def load_fares(connection: sqlite3.Connection, service_date: str) -> FareTable:
         (service_date,)
     ):
         cls = price_class(vehicle)
-        if cls is None or price is None:
+        if cls is None or price is None or (cls == "simple" and price > MAX_SIMPLE_KOP):
             continue
         seen[FareTable.key(cls, a, b)][price] += 1
         numbers[normalize_number(number)][cls] += 1
     for key, counts in seen.items():
-        price, _ = counts.most_common(1)[0]
+        price = min(counts) if key[0] in DYNAMIC_CLASSES else counts.most_common(1)[0][0]
         table.prices[key] = price
         if len(counts) > 1:
             table.conflicts.append((*key, sorted(counts)))

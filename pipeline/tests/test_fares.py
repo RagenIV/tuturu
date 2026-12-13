@@ -68,6 +68,42 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class LoadFaresTest(unittest.TestCase):
+    def make(self):
+        import tempfile
+        from pathlib import Path
+        from tuturu import db
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        connection = db.connect(Path(tmp.name) / "t.sqlite")
+        self.addCleanup(connection.close)
+        return connection
+
+    def offer(self, number, vehicle, price, a="A", b="B", dep="08:17", arr="10:20"):
+        from tuturu.prices import Offer
+        return Offer(number, vehicle, "", f"2026-12-15T{dep}:00+03:00", f"2026-12-15T{arr}:00+03:00",
+                     a, b, price, "exact", "ALLOWED")
+
+    def test_dynamic_price_is_the_lowest_and_glitch_is_dropped(self):
+        from tuturu.fares import load_fares
+        from tuturu.prices import save_fares
+        c = self.make()
+        save_fares(c, "2026-12-15", "A", "B", [
+            self.offer("712", "swallow", 64723), self.offer("714", "swallow", 529595),
+            self.offer("716", "swallow", 529595), self.offer("6013", "simple", 1693000)])
+        table = load_fares(c, "2026-12-15")
+        self.assertEqual(table.get("swallow", "A", "B"), 64723)
+        self.assertIsNone(table.get("simple", "A", "B"))
+
+    def test_offer_without_station_code_needs_matching_time(self):
+        from tuturu.prices import save_fares
+        c = self.make()
+        c.execute("INSERT INTO stop_times VALUES ('h', '2026-12-12', 0, 'A', NULL, '2026-12-12T08:17:00+03:00', NULL)")
+        offers = [self.offer("712", "swallow", 81567, a="None"),
+                  self.offer("702", "swallow", 1, a="None", dep="12:26"), self.offer("1", "simple", 1, a="C")]
+        self.assertEqual(save_fares(c, "2026-12-15", "A", "B", offers), 1)
+
+
 class AbsentPriceTest(unittest.TestCase):
     def test_absent_price_is_unknown_not_free(self):
         import json

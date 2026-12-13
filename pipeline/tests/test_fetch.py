@@ -103,7 +103,7 @@ class FetcherTest(unittest.TestCase):
         self.assertEqual(self.clock.sleeps.count(OUTAGE_PAUSE), 4)
 
     def test_patience_is_limited_and_not_for_http_errors(self):
-        fetcher = self.make(FakeNetwork(*[ConnectionError("нет сети")] * 50), patience=3600)
+        fetcher = self.make(FakeNetwork(*[ConnectionError("нет сети")] * 200), patience=3600)
         with self.assertRaises(FetchError):
             fetcher.fetch("http://x/a")
         self.assertLess(self.clock.now, 2 * 3600)

@@ -17,7 +17,7 @@ from .node import NodeCrawl, directory, patiently
 from .regions import seeds
 from .runs import build_runs
 from .weekly import WeeklyCrawl
-from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs, week_pairs
+from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs, resave_fares, week_pairs
 
 RETRY_PAUSE = 30 * 60  # секунд ожидания, если tutu показал капчу
 MAX_FAILED_IN_ROW = 3
@@ -185,6 +185,9 @@ def cmd_prices(args: argparse.Namespace) -> None:
     fetcher = _fetcher(args)
     connection = storage.connect(args.db)
     day = args.date.isoformat()
+    if args.resave:
+        print(f"Разобрано заново пар: {resave_fares(fetcher, connection, day)}")
+        return
     pairs = reference_pairs(connection, day, args.refs) if args.refs else []
     if args.week:
         pairs += week_pairs(connection, day)
@@ -483,6 +486,8 @@ def main(argv: list[str] | None = None) -> None:
     prices.add_argument("--week", action="store_true",
                         help="цены для всех поездов базовой недели, экономно: общие опорные концы (fare_refs.py)")
     prices.add_argument("--pairs", nargs="*", default=[], help="отдельные пары КОД:КОД")
+    prices.add_argument("--resave", action="store_true",
+                        help="заново разобрать уже скачанные страницы цен, без сети")
     prices.add_argument("--wait-hours", type=float, default=0,
                         help="сколько часов ждать снятия капчи, проверяя раз в 30 минут")
     prices.set_defaults(func=cmd_prices)

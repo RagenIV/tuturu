@@ -81,9 +81,32 @@ def parse_search(trimmed: str) -> list[Offer]:
     return [replace(o, price_kop=None) if o.price_type == "absent" else o for o in offers]
 
 
+def own_offers(connection, from_code: str, to_code: str, offers: list[Offer]) -> list[Offer]:
+    """Поезда именно этой пары станций.
+
+    У станций, где останавливаются и поезда дальнего следования (Владимир, Чудово…), tutu иногда не называет код
+    пригородной станции. Такой поезд берём, если в эту минуту он есть в нашем расписании станции.
+    """
+    minutes: dict[tuple[str, str], set[str]] = {}
+
+    def same(code: str, wanted: str, moment: str, column: str) -> bool:
+        if code == wanted:
+            return True
+        if code not in ("", "None"):
+            return False
+        if (wanted, column) not in minutes:
+            minutes[wanted, column] = {t for (t,) in connection.execute(
+                f"SELECT DISTINCT substr({column}, 12, 5) FROM stop_times"
+                f" WHERE station_code = ? AND {column} IS NOT NULL", (wanted,))}
+        return moment[11:16] in minutes[wanted, column]
+
+    return [o for o in offers if same(o.from_code, from_code, o.departure, "departure")
+            and same(o.to_code, to_code, o.arrival, "arrival")]
+
+
 def save_fares(connection, service_date: str, from_code: str, to_code: str, offers: list[Offer]) -> int:
     """Записать цены пары. Возвращает число прямых поездов именно этой пары."""
-    own = [o for o in offers if o.from_code == from_code and o.to_code == to_code]
+    own = own_offers(connection, from_code, to_code, offers)
     connection.execute(
         "INSERT OR REPLACE INTO fare_queries VALUES (?, ?, ?, ?)", (from_code, to_code, service_date, len(own))
     )
@@ -103,6 +126,21 @@ def fetch_fares(fetcher, connection, service_date: str, from_code: str, to_code:
     day = f"{service_date[8:10]}.{service_date[5:7]}.{service_date[:4]}"
     text = fetcher.fetch(SEARCH_URL.format(a=from_code, b=to_code, date=day), trim=trim_search_page)
     return save_fares(connection, service_date, from_code, to_code, parse_search(text))
+
+
+def resave_fares(fetcher, connection, service_date: str) -> int:
+    """Заново разобрать уже скачанные страницы цен (после правок разбора). Возвращает число пар."""
+    day = f"{service_date[8:10]}.{service_date[5:7]}.{service_date[:4]}"
+    pairs = connection.execute(
+        "SELECT from_code, to_code FROM fare_queries WHERE service_date = ?", (service_date,)).fetchall()
+    done = 0
+    for a, b in pairs:
+        url = SEARCH_URL.format(a=a, b=b, date=day)
+        row = fetcher.db.execute("SELECT 1 FROM responses WHERE key = ?", (f"GET {url}",)).fetchone()
+        if row:  # в сеть не ходим
+            save_fares(connection, service_date, a, b, parse_search(fetcher.fetch(url, trim=trim_search_page)))
+            done += 1
+    return done
 
 
 def reference_pairs(connection, service_date: str, references: list[str]) -> list[tuple[str, str]]:
