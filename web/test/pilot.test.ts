@@ -25,7 +25,8 @@ describe.skipIf(!available)("реальная сеть: случайные за�
     const names = (city: string) => net.cityByName(city)?.stations.map((id) => net.stations[id]!.name) ?? [];
     expect(names("Москва")).toEqual(expect.arrayContaining(
       ["Москва Ленинградская", "Москва Киевская", "Москва Казанская", "Москва Ярославская", "Москва Павелецкая"]));
-    expect(names("санкт-петербург")).toHaveLength(3);
+    expect(names("санкт-петербург").sort()).toEqual(["Санкт-Петербург Ладож.", "Санкт-Петербург-Балт.",
+      "Санкт-Петербург-Витеб.", "Санкт-Петербург-Главн.", "Санкт-Петербург-Финл."]);
     expect(names("Тверь")).toEqual([]);
     const from = net.cityByName("Москва")!.stations, to = [net.stationByName("Тула-1-Курская")!.id];
     const all = searchWindow(net, from, to, 6 * 60, 6 * 60);
@@ -82,11 +83,14 @@ describe.skipIf(!available)("реальная сеть: случайные за�
       j.legs.map((l) => (l.kind === "train" ? `${l.trip.id}@${l.boardPos}-${l.alightPos}` : "w")).join("+");
     let seed = 7;
     const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
-    const busy = net.stations.filter((s) => net.patternsAtStop[s.id]!.length > 0);
+    const hubs = net.stations.filter((s) => net.patternsAtStop[s.id]!.length >= 30);
     let compared = 0;
     for (let q = 0; q < 12; q++) {
-      const from = busy[Math.floor(random() * busy.length)]!;
-      const to = busy[Math.floor(random() * busy.length)]!;
+      // Сеть — вся Россия: случайные пары почти всегда далеко друг от друга, а на многих линиях лишь несколько
+      // поездов в день. Поэтому первая станция крупная, вторая — на линии первой.
+      const from = hubs[Math.floor(random() * hubs.length)]!;
+      const line = net.patterns[net.patternsAtStop[from.id]![Math.floor(random() * net.patternsAtStop[from.id]!.length)]!.pattern]!.stops;
+      const to = net.stations[line[Math.floor(random() * line.length)]!]!;
       if (from.id === to.id) continue;
       const start = 5 * 60 + Math.floor(random() * 10 * 60), window = 60;
       const range = searchWindow(net, [from.id], [to.id], start, window, { cost });

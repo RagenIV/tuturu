@@ -30,6 +30,7 @@ from .parse import (
 from .timeline import AnchorError
 from .weekly import WEEKLY_API, WEEKLY_MAX_AGE
 
+NO_PAGE_DAYS = 3  # сколько дней не просить снова страницу поезда, которая не открылась (обычно HTTP 404)
 DIRECTION_PAGE = "https://www.tutu.ru/{n:02d}.php"
 MOSCOW_DIRECTIONS = range(1, 11)  # 11 (БМО) и 12 (МЦК) списка станций не содержат
 
@@ -289,6 +290,8 @@ class NodeCrawl:
         self.names: dict[str, str] = {}
         self.own_pages: dict[str, TrainPage | None] = {}  # страницы поездов, чьи остановки берём с них (_refine)
         self.zones: dict[str, tzinfo] = {}
+        self.no_page = self._failed_pages()  # поезда, чья страница не открылась: снова не просим
+        unknown: set[str] = set()           # станции, расписание которых tutu не отдаёт
         timetables = self._timetables(self.core)
         core = set(self.core)
         while True:
@@ -299,16 +302,16 @@ class NodeCrawl:
             wanted = {code for p in self.pages.values() for code, _ in page_stops(p)}
             for r in routes.values():
                 wanted |= {r.info.route_from_code, r.info.route_to_code}
-            missing = sorted(wanted - set(timetables))
+            missing = sorted(wanted - set(timetables) - unknown)
             if not missing and self.expand:
                 routes = self._refine(routes, wanted)
-                missing = sorted({code for r in routes.values() for code, _ in r.stops} - set(timetables))
+                missing = sorted({code for r in routes.values() for code, _ in r.stops}
+                                 - set(timetables) - unknown)
             if not missing:
                 return routes
             self.log(f"Поездов {len(routes)}; станций не из справочника: {len(missing)}")
             found = self._timetables(missing)
-            if not found:
-                return routes
+            unknown |= set(missing) - set(found)
             timetables |= found
 
     def _timetables(self, codes: list[str]) -> dict[str, StationTimetable]:
@@ -331,9 +334,11 @@ class NodeCrawl:
                     longest[r.group] = h
         self.log(f"Поездов {len(routes)}; страниц поездов нужно: {len(longest)}")
         for i, (group, h) in enumerate(longest.items(), 1):
-            page = self._cached_page(h) or self._fetch_page(routes[h])
+            page = None if h in self.no_page else self._cached_page(h) or self._fetch_page(routes[h])
             if page:
                 self.pages[group] = page
+            else:
+                self.no_page.add(h)
             if i % 20 == 0 or i == len(longest):
                 self.log(f"  страница {i}/{len(longest)}; запросов в сеть {self.fetcher.stats['network']}")
 
@@ -350,7 +355,8 @@ class NodeCrawl:
         for i, h in enumerate(sorted(suspects), 1):
             route = routes[h]
             if h not in self.own_pages:
-                self.own_pages[h] = self._cached_page(h) or self._fetch_page(route)
+                self.own_pages[h] = (None if h in self.no_page
+                                     else self._cached_page(h) or self._fetch_page(route))
             if self.own_pages[h]:
                 try:
                     routes[h] = replace(route, stops=page_times(self.own_pages[h], *route.stops[0], self.zones))
@@ -373,7 +379,18 @@ class NodeCrawl:
             except (FetchError, ParseError) as e:
                 error = e
         self.log(f"  ! поезд {route.info.number} ({route.info.train_hash}): {error}")
+        self.fetcher.db.execute("INSERT OR REPLACE INTO failed_pages VALUES (?, ?)",
+                                (route.info.train_hash, time.time()))
+        self.fetcher.db.commit()
         return None
+
+    def _failed_pages(self) -> set[str]:
+        """Страницы, которые не открылись за последние дни: после перезапуска обхода не тратим на них запросы."""
+        db = self.fetcher.db
+        db.execute("CREATE TABLE IF NOT EXISTS failed_pages (train_hash TEXT PRIMARY KEY, failed_at REAL)")
+        rows = db.execute("SELECT train_hash FROM failed_pages WHERE failed_at > ?",
+                          (time.time() - NO_PAGE_DAYS * 86400,))
+        return {h for (h,) in rows}
 
     def _cached_page(self, train_hash: str) -> TrainPage | None:
         """Страница поезда, скачанная раньше на любую дату: перевозчик и остановки от даты не зависят."""

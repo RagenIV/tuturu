@@ -8,7 +8,7 @@ from pathlib import Path
 
 from tuturu import db as storage
 from tuturu.export import export_network
-from tuturu.node import align_day, assemble, city_stations, drop_nested, overlapping, page_times, fill_carriers, is_closed, parse_direction, running_days
+from tuturu.node import NodeCrawl, align_day, assemble, city_stations, drop_nested, overlapping, page_times, fill_carriers, is_closed, parse_direction, running_days
 from tuturu.parse import StationDeparture, StationTimetable, TrainPage, TrainStop
 
 MSK = timezone(timedelta(hours=3))
@@ -88,6 +88,31 @@ class AssembleTest(unittest.TestCase):
         routes = assemble([station("A", ("t", "06:00", [], "A", "Z")), station("B", ("t", "06:10", [], "A", "Z"))])
         self.assertFalse(routes["t"].complete)
         self.assertEqual(routes["t"].weekdays, (1, 2, 3, 4, 5, 6, 7))
+
+    def test_unavailable_station_does_not_skip_refining(self):
+        # Расписание Z tutu не отдаёт: обход всё равно должен дойти до страниц неполных поездов.
+        known = {"A": station("A", ("t", "06:00", [], "A", "Z")), "B": station("B", ("t", "06:10", [], "A", "Z"))}
+        asked, refined = [], []
+
+        class Crawl(NodeCrawl):
+            def _timetables(self, codes):
+                asked.append(list(codes))
+                return {c: known[c] for c in codes if c in known}
+
+            def _group_pages(self, routes):
+                pass
+
+            def _failed_pages(self):
+                return set()
+
+            def _refine(self, routes, real):
+                refined.append(set(routes))
+                return routes
+
+        routes = Crawl(None, None, ["A"], log=lambda m: None, expand=True).run()
+        self.assertEqual(set(routes), {"t"})
+        self.assertEqual(asked, [["A"], ["Z"]])  # второй раз Z не спрашиваем
+        self.assertEqual(refined, [{"t"}])
 
     def test_page_is_asked_for_a_day_the_train_runs(self):
         route = assemble([station("A", ("t", "06:00", [1, 2], "A", "B")),
