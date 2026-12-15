@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from dataclasses import dataclass, replace
+from datetime import date, timedelta
 
 SEARCH_URL = "https://www.tutu.ru/rasp.php?st1={a}&st2={b}&date={date}"
 TRIM_VERSION = 1
@@ -40,7 +42,9 @@ def _next_data(text: str) -> dict:
 
 def trim_search_page(text: str) -> str:
     """Оставить от страницы поиска только поезда и цены (JSON на пару килобайт)."""
-    data = _next_data(text)["props"]["pageProps"]["backendData"]["serverSearchData"]
+    data = _next_data(text)["props"]["pageProps"]["backendData"]["serverSearchData"] or {}
+    if not data.get("dictionary"):  # пара без поездов (например, техническая остановка): tutu не присылает ничего
+        return json.dumps({"v": TRIM_VERSION, "offers": []})
     common = data["dictionary"]["common"]
     etrain = data["dictionary"]["etrain"]
     points = {str(pid): str(p.get("etrainId", "")) for pid, p in etrain.get("points", {}).items()}
@@ -209,8 +213,8 @@ def all_stop_pairs(trips, classes) -> list[tuple[str, str]]:
     return list(pairs)
 
 
-def week_pairs(connection, service_date: str) -> list[tuple[str, str]]:
-    """Пары, которых хватит на цены всех поездов базовой недели; уже спрошенные не повторяем.
+def week_pairs(connection) -> list[tuple[str, str]]:
+    """Пары, которых хватит на цены всех поездов базовой недели; уже спрошенные (на любую дату) не повторяем.
 
     Обычный тариф — по общим опорным концам (fare_refs.py), Ласточки — все пары остановок,
     остальные (РЭКС, Спутник, «Скорый») — от концов каждого поезда.
@@ -219,11 +223,11 @@ def week_pairs(connection, service_date: str) -> list[tuple[str, str]]:
     from .fares import load_fares, load_trips, trip_class
     from .geo import distance_km
 
+    # На технических остановках («Пост 60 км (тех.)») пассажиров не сажают, и поиск tutu о них ничего не знает.
     place = {c: (lat, lon) for c, lat, lon in connection.execute(
-        "SELECT code, lat, lon FROM stations WHERE lat IS NOT NULL")}
-    table = load_fares(connection, service_date)
-    known = {frozenset(p) for p in connection.execute(
-        "SELECT from_code, to_code FROM fare_queries WHERE service_date = ?", (service_date,))}
+        "SELECT code, lat, lon FROM stations WHERE lat IS NOT NULL AND name NOT LIKE '%(тех%'")}
+    table = load_fares(connection)
+    known = {frozenset(p) for p in connection.execute("SELECT from_code, to_code FROM fare_queries")}
     by_class: dict[str, list] = {}
     for number, type_code, stops in load_trips(connection, regular=True):
         stops = [s for s in stops if s in place]
@@ -239,3 +243,39 @@ def week_pairs(connection, service_date: str) -> list[tuple[str, str]]:
         pairs += all_stop_pairs(trips, lambda *_: cls) if cls.startswith("swallow") else end_pairs(trips)
     unique = {frozenset(p): p for p in reversed(pairs)}
     return [p for p in pairs if unique.pop(frozenset(p), None) and frozenset(p) not in known]
+
+
+def pair_weekdays(connection, pairs) -> dict[tuple[str, str], set[int]]:
+    """По каким дням недели (1 = пн) от первой станции пары уходит поезд базовой недели, идущий через обе.
+
+    Поиск tutu показывает только поезда выбранного дня, а по России много поездов не каждый день.
+    """
+    wanted = {tuple(p) for p in pairs}
+    weekdays = {h: json.loads(w) for h, w in connection.execute("SELECT train_hash, weekdays FROM regular_trains")}
+    stops: dict[str, dict[str, tuple[int, int]]] = defaultdict(dict)  # станция → поезд → (место, сдвиг в днях)
+    first_date: dict[str, str] = {}
+    for h, day, seq, code, moment in connection.execute(
+        "SELECT train_hash, service_date, seq, station_code, COALESCE(departure, arrival) FROM stop_times"
+        " WHERE arrival IS NOT NULL OR departure IS NOT NULL ORDER BY train_hash, service_date, seq"):
+        if h not in weekdays or first_date.setdefault(h, day) != day:
+            continue  # у поезда базовой недели берём одну дату
+        shift = (date.fromisoformat(moment[:10]) - date.fromisoformat(day)).days
+        stops[code].setdefault(h, (seq, shift))
+    result: dict[tuple[str, str], set[int]] = {}
+    for a, b in wanted:
+        days: set[int] = set()
+        for h, (i, shift) in stops.get(a, {}).items():
+            j = stops.get(b, {}).get(h)
+            if j is not None and j[0] > i:
+                days |= {(w - 1 + shift) % 7 + 1 for w in weekdays[h]}
+        result[a, b] = days
+    return result
+
+
+def next_date(weekdays: set[int], start: date) -> date:
+    """Первый день с start, когда ходит поезд; дни неизвестны — сам start."""
+    for k in range(7):
+        day = start + timedelta(days=k)
+        if not weekdays or day.isoweekday() in weekdays:
+            return day
+    return start

@@ -96,14 +96,15 @@ class FareTable:
         return (value if value > 0 else self.min_price.get(cls, 0)), False
 
 
-def load_fares(connection: sqlite3.Connection, service_date: str) -> FareTable:
+def load_fares(connection: sqlite3.Connection, service_date: str | None = None) -> FareTable:
+    """Цены на дату; без даты — за все даты сразу (пары по России спрашиваем на день, когда там ходят поезда)."""
     table = FareTable()
     seen: dict[tuple[str, str, str], Counter] = defaultdict(Counter)
     numbers: dict[str, Counter] = defaultdict(Counter)
     for a, b, number, vehicle, price in connection.execute(
         "SELECT from_code, to_code, number, vehicle, price_kop FROM fares"
-        " WHERE service_date = ? AND price_type != 'absent'",  # старые записи «цены нет» хранились как 0
-        (service_date,)
+        " WHERE (? IS NULL OR service_date = ?) AND price_type != 'absent'",  # старые «цены нет» хранились как 0
+        (service_date, service_date)
     ):
         cls = price_class(vehicle)
         if cls is None or price is None or (cls == "simple" and price > MAX_SIMPLE_KOP):

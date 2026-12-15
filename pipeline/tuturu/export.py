@@ -113,7 +113,7 @@ def export_network(db: sqlite3.Connection, first_date: str, days: int, out: Path
         "SELECT code, name, lat, lon, geo_method FROM stations WHERE lat IS NOT NULL ORDER BY code") if row[0] in used]
     station_id = {code: i for i, (code, *_rest) in enumerate(stations)}
 
-    fare_table = load_fares(db, fare_date or first_date)
+    fare_table = load_fares(db, fare_date)  # без даты — цены за все дни сбора
     place = {code: (lat, lon) for code, _, lat, lon, _ in stations}
     picker = EndsPicker(fare_table, lambda a, b: distance_km(*place[a], *place[b]) if a in place and b in place
                         else float("inf"))

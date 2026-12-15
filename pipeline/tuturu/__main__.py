@@ -17,7 +17,8 @@ from .node import NodeCrawl, directory, patiently
 from .regions import seeds
 from .runs import build_runs
 from .weekly import WeeklyCrawl
-from .prices import all_stop_pairs, end_pairs, fetch_fares, reference_pairs, resave_fares, week_pairs
+from .prices import (all_stop_pairs, end_pairs, fetch_fares, next_date, pair_weekdays, reference_pairs, resave_fares,
+                     week_pairs)
 
 RETRY_PAUSE = 30 * 60  # секунд ожидания, если tutu показал капчу
 MAX_FAILED_IN_ROW = 3
@@ -184,13 +185,15 @@ def cmd_prices(args: argparse.Namespace) -> None:
     """Собрать цены: от опорных станций до всех станций их поездов и/или заданные пары."""
     fetcher = _fetcher(args)
     connection = storage.connect(args.db)
-    day = args.date.isoformat()
+    if args.date is None and (args.resave or args.refs or args.ends or not args.week):
+        sys.exit("--date нужна всем режимам, кроме --week")
+    day = args.date.isoformat() if args.date else None
     if args.resave:
         print(f"Разобрано заново пар: {resave_fares(fetcher, connection, day)}")
         return
     pairs = reference_pairs(connection, day, args.refs) if args.refs else []
     if args.week:
-        pairs += week_pairs(connection, day)
+        pairs += week_pairs(connection)
     if args.ends:
         # От концов каждого поезда до его остановок — по ним модель считает цену любого участка (fares.py).
         trips = load_trips(connection)
@@ -202,7 +205,9 @@ def cmd_prices(args: argparse.Namespace) -> None:
                 known.add(frozenset(p))
                 pairs.append(p)
     pairs += [tuple(p.split(":")) for p in args.pairs]
-    print(f"Цены на {day}: пар {len(pairs)}")
+    # Без --date каждую пару спрашиваем на ближайший день (с завтрашнего), когда через неё идёт поезд.
+    weekdays = pair_weekdays(connection, pairs) if day is None else {}
+    print(f"Цены на {day or 'дни, когда ходят поезда'}: пар {len(pairs)}")
     deadline = time.monotonic() + args.wait_hours * 3600
     done = 0
     failed: list[str] = []
@@ -210,7 +215,8 @@ def cmd_prices(args: argparse.Namespace) -> None:
     while done < len(pairs):
         a, b = pairs[done]
         try:
-            found = fetch_fares(fetcher, connection, day, a, b)
+            when = day or next_date(weekdays.get((a, b), set()), date.today() + timedelta(days=1)).isoformat()
+            found = fetch_fares(fetcher, connection, when, a, b)
         except BlockedError as error:
             if time.monotonic() + RETRY_PAUSE > deadline:
                 print(f"Остановлено: {error}. Готово {done} из {len(pairs)} — повторите запуск позже.")
@@ -486,13 +492,14 @@ def main(argv: list[str] | None = None) -> None:
     export.add_argument("--days", type=int, default=7, help="сколько дней (рейсы собирает calendar или runs)")
     export.add_argument("--weekly", action="store_true",
                         help="базовая неделя с --date: расписание повторяется каждую неделю на любую дату")
-    export.add_argument("--fare-date", type=date.fromisoformat, help="дата, на которую собраны цены (по умолчанию --date)")
+    export.add_argument("--fare-date", type=date.fromisoformat, help="брать цены только этого дня сбора (по умолчанию — все)")
     export.add_argument("--out", type=Path,
                         default=DATA_DIR.parent / "web" / "public" / "data" / "network.json")
     export.set_defaults(func=cmd_export)
 
     prices = commands.add_parser("prices", help="цены из поиска tutu")
-    prices.add_argument("--date", type=date.fromisoformat, required=True)
+    prices.add_argument("--date", type=date.fromisoformat,
+                        help="на какой день спрашивать; без неё (только с --week) — для каждой пары свой день")
     prices.add_argument("--refs", nargs="*", default=[],
                         help="опорные станции: цены от них до всех станций их поездов")
     prices.add_argument("--ends", action="store_true",

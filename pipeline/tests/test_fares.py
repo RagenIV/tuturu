@@ -104,6 +104,21 @@ class LoadFaresTest(unittest.TestCase):
         self.assertEqual(save_fares(c, "2026-12-15", "A", "B", offers), 1)
 
 
+class PairDaysTest(LoadFaresTest):
+    def test_pair_is_asked_on_a_day_its_train_runs(self):
+        from datetime import date
+        from tuturu.prices import next_date, pair_weekdays
+        c = self.make()
+        # Поезд по субботам из A в 23:50, в B и C — уже в воскресенье.
+        c.execute("INSERT INTO regular_trains VALUES ('h', '[6]')")
+        for seq, code, moment in [(0, "A", "2026-12-19T23:50"), (1, "B", "2026-12-20T00:20"), (2, "C", "2026-12-20T01:00")]:
+            c.execute("INSERT INTO stop_times VALUES ('h', '2026-12-19', ?, ?, NULL, ?, NULL)", (seq, code, moment))
+        days = pair_weekdays(c, [("A", "C"), ("B", "C"), ("C", "A"), ("A", "X")])
+        self.assertEqual(days, {("A", "C"): {6}, ("B", "C"): {7}, ("C", "A"): set(), ("A", "X"): set()})
+        self.assertEqual(next_date({6}, date(2026, 12, 16)), date(2026, 12, 19))
+        self.assertEqual(next_date(set(), date(2026, 12, 16)), date(2026, 12, 16))
+
+
 class AbsentPriceTest(unittest.TestCase):
     def test_absent_price_is_unknown_not_free(self):
         import json
