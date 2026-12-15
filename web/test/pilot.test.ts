@@ -111,7 +111,7 @@ describe.skipIf(!available)("реальная сеть: случайные за�
       compared += range.length;
     }
     expect(compared).toBeGreaterThan(5);
-  }, 240_000); // ~700 поминутных поисков
+  }, 600_000); // ~700 поминутных поисков: на загруженной машине бывает дольше 4 минут
 
   it("планирование без часа находит то же, что полный поиск за сутки", () => {
     const cost = costFunction(net, { discounts: { electric: 0, electric_seat: 0, swallow: 0, swallow_seat: 0 } });

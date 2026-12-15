@@ -1,4 +1,5 @@
 import "./style.css";
+import { fromData, toData, type AlternativesReply, type AlternativesRequest } from "./alternatives";
 import { clock, duration, parseClock } from "./engine/format";
 import { DAYS_AHEAD, Network, addDays, type Category, type RawNetwork } from "./engine/network";
 import { planDates, planDay, type DayFilter, type Planned } from "./engine/planner";
@@ -135,6 +136,8 @@ async function main(): Promise<void> {
   form.addEventListener("change", saveSettings);
   // Перебор дней идёт с паузами; новый поиск отменяет недоделанный.
   let searchSeq = 0;
+  let worker: Worker | undefined;
+  let workerBusy = false;
 
   function maybeSearch(): void {
     if (field<HTMLInputElement>("from").value && field<HTMLInputElement>("to").value) search();
@@ -156,6 +159,7 @@ async function main(): Promise<void> {
     if (!from.stations.length || !to.stations.length) return showMessage("Станции отправления и назначения совпадают.");
     saveSettings();
     const seq = ++searchSeq;
+    if (workerBusy) alternativesWorker(); // прошлый поиск других маршрутов больше не нужен
     const kinds = readKinds();
     if (!kinds.length) return showMessage("Не выбран ни один вид поездов. Отметьте хотя бы один в начале формы.");
     if (planMode()) {
@@ -168,8 +172,9 @@ async function main(): Promise<void> {
     }
     const profile = readProfile();
     const started = performance.now();
-    const search = (n: Network) => searchWindow(n, from.stations, to.stations, parseClock(field<HTMLInputElement>("time").value),
-      Number(field<HTMLSelectElement>("window").value) * 60, searchOptions(n, profile));
+    const earliest = parseClock(field<HTMLInputElement>("time").value);
+    const windowMinutes = Number(field<HTMLSelectElement>("window").value) * 60;
+    const search = (n: Network) => searchWindow(n, from.stations, to.stations, earliest, windowMinutes, searchOptions(n, profile));
     let dayNet = networkFor(date, kinds);
     let journeys = search(dayNet);
     let longNote = "";
@@ -180,11 +185,41 @@ async function main(): Promise<void> {
     }
     const head = `${from.label} → ${to.label}, ${dayText(date)}: ` +
       `вариантов ${journeys.length} · ${(performance.now() - started).toFixed(0)} мс${longNote}`;
-    renderResults(mapView, journeys.map((journey) => ({ date, net: dayNet, journey })), {
+    const shown = renderResults(mapView, journeys.map((journey) => ({ date, net: dayNet, journey })), {
       head, profile, rate: readRate(), showDates: false,
       empty: "В этом окне на электричках не доехать. Попробуйте окно побольше, другое время или больше пересадок." +
         (date === lastDate ? ` Расписание собрано по ${dayText(lastDate)}, поэтому поездки, которые идут дальше, не находятся.` : "") + excludedNote(kinds),
     });
+    if (!journeys.length) return;
+    // Совсем другие маршруты ищутся дольше — в фоновом потоке; показываем их по одному, когда найдутся.
+    const list = shown.alternatives();
+    const net = dayNet;
+    const { cost, ...options } = searchOptions(net, profile);
+    const worker = alternativesWorker();
+    worker.onmessage = (event: MessageEvent<AlternativesReply>) => {
+      const m = event.data;
+      if (m.id !== seq) return;
+      if ("legs" in m) return list.add({ date, net, journey: fromData(net, m.legs, cost) }, m.shared);
+      workerBusy = false;
+      if ("error" in m) console.error("Поиск других маршрутов:", m.error);
+      list.finish();
+    };
+    workerBusy = true;
+    worker.postMessage({
+      id: seq, url: new URL(`${import.meta.env.BASE_URL}data/network.json`, location.href).href,
+      date, kinds, daysAhead: net.daysAhead, from: from.stations, to: to.stations, earliest, windowMinutes,
+      options, profile, found: journeys.map(toData),
+    } satisfies AlternativesRequest);
+  }
+
+  /** Поток для поиска других маршрутов. Если он ещё занят прошлым поиском — начинаем с новым. */
+  function alternativesWorker(): Worker {
+    if (worker && workerBusy) {
+      worker.terminate();
+      worker = undefined;
+      workerBusy = false;
+    }
+    return (worker ??= new Worker(new URL("./alternatives.worker.ts", import.meta.url), { type: "module" }));
   }
 
   /** Без даты и часа: перебираем подходящие дни и выбираем, когда ехать. */
@@ -317,7 +352,17 @@ interface ResultsView {
   perDay?: boolean;
 }
 
-function renderResults(mapView: MapView, items: Planned[], view: ResultsView): void {
+interface AlternativeList {
+  add(item: Planned, shared: number): void;
+  finish(): void;
+}
+
+interface ShownResults {
+  /** Раздел «совсем другие маршруты» под вариантами: туда добавляются найденные позже. */
+  alternatives(): AlternativeList;
+}
+
+function renderResults(mapView: MapView, items: Planned[], view: ResultsView): ShownResults {
   results.innerHTML = "";
   mapView.showJourney();
   const head = document.createElement("p");
@@ -327,7 +372,7 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
   if (!items.length) {
     showMessage(view.empty);
     results.prepend(head);
-    return;
+    return { alternatives: () => ({ add: () => undefined, finish: () => undefined }) };
   }
   const { profile, rate } = view;
   const journeys = items.map((i) => i.journey);
@@ -343,7 +388,7 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
   };
 
   const cards: { card: HTMLButtonElement; journey: Journey }[] = [];
-  const makeCard = (j: Journey, withBadges = true): HTMLButtonElement => {
+  const makeCard = (j: Journey, withBadges = true, note = ""): HTMLButtonElement => {
     const { net, date } = itemOf.get(j)!;
     const card = document.createElement("button");
     card.type = "button";
@@ -367,6 +412,7 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
     const meta = document.createElement("div");
     meta.className = "meta";
     if (withBadges) for (const [text, cls] of badgesOf(j)) meta.append(span(text, cls));
+    if (note) meta.append(span(note, "badge other"));
     meta.append(span(j.transfers === 0 ? "без пересадок" : `пересадок: ${j.transfers}`));
     const cats = new Set(j.legs.flatMap((l) => (l.kind === "train" ? [l.trip.category] : [])));
     for (const c of cats) meta.append(span(net.raw.meta.categories[c], "cat"));
@@ -421,6 +467,38 @@ function renderResults(mapView: MapView, items: Planned[], view: ResultsView): v
     results.append(all);
   }
   cards[0]!.card.click();
+
+  return {
+    alternatives(): AlternativeList {
+      const section = document.createElement("details");
+      section.className = "all-options other-routes";
+      section.open = true;
+      const summary = document.createElement("summary");
+      const hint = document.createElement("p");
+      hint.className = "summary-line";
+      hint.textContent = "Другими линиями и через другие пересадки, без петель и возвратов туда, где уже были. " +
+        "Каждый — самый быстрый из тех, у кого почти нет общего пути с вариантами выше.";
+      section.append(summary, hint);
+      results.append(section);
+      let count = 0;
+      const title = (searching: boolean) => {
+        summary.textContent = `Совсем другие маршруты${count ? `: ${count}` : ""}${searching ? " · ищу…" : ""}`;
+      };
+      title(true);
+      return {
+        add(item, shared) {
+          itemOf.set(item.journey, item);
+          count++;
+          title(true);
+          section.append(makeCard(item.journey, false, `общий путь с вариантами выше: ${Math.round(shared * 100)} %`));
+        },
+        finish() {
+          title(false);
+          if (!count) hint.textContent = "Других дорог нет: все маршруты в этом окне идут в основном там же, что и варианты выше.";
+        },
+      };
+    },
+  };
 }
 
 /** Полный маршрутный лист: поезда, пересадки, пешие переходы. */
@@ -478,6 +556,8 @@ function routeSheet(net: Network, j: Journey, profile: Profile): HTMLElement {
   return list;
 }
 
+const LEGEND_KEY = "tuturu.legend";
+
 function renderLegend(net: Network, mapView: MapView): void {
   const legend = document.querySelector<HTMLElement>("#legend")!;
   const counts = new Map<string, number>();
@@ -486,7 +566,23 @@ function renderLegend(net: Network, mapView: MapView): void {
     const c = MapView.mainCarrier(t.carrier);
     counts.set(c, (counts.get(c) ?? 0) + 1);
   }
-  legend.innerHTML = `<h3>Перевозчики (поездов ${mapView.dayName})</h3>`;
+  legend.innerHTML = `<div class="legend-head"><h3>Перевозчики (поездов ${mapView.dayName})</h3>` +
+    `<button type="button" class="legend-toggle"></button></div><div class="legend-body"></div>`;
+  const body = legend.querySelector<HTMLElement>(".legend-body")!;
+  const toggle = legend.querySelector<HTMLButtonElement>(".legend-toggle")!;
+  const saved = localStorage.getItem(LEGEND_KEY);
+  // На телефоне легенда закрывала бы карту — там по умолчанию свёрнута.
+  const show = (open: boolean) => {
+    legend.classList.toggle("collapsed", !open);
+    toggle.textContent = open ? "Свернуть" : "Развернуть";
+    toggle.setAttribute("aria-expanded", String(open));
+  };
+  show(saved === null ? !matchMedia("(max-width: 760px)").matches : saved === "open");
+  toggle.addEventListener("click", () => {
+    const open = legend.classList.contains("collapsed");
+    show(open);
+    localStorage.setItem(LEGEND_KEY, open ? "open" : "closed");
+  });
   for (const [carrier, color] of mapView.carrierColors) {
     const button = document.createElement("button");
     button.type = "button";
@@ -498,13 +594,13 @@ function renderLegend(net: Network, mapView: MapView): void {
       const off = button.classList.toggle("off");
       mapView.setCarrierVisible(carrier, !off);
     });
-    legend.append(button);
+    body.append(button);
   }
   const more = document.createElement("a");
   more.className = "history-link";
   more.href = "history.html";
   more.textContent = "История перевозчиков →";
-  legend.append(more);
+  body.append(more);
 }
 
 function syncDiscounts(): void {
