@@ -104,5 +104,30 @@ class MatchTest(unittest.TestCase):
         self.assertEqual(misplaced(matches, trains, 160), ["d"])
 
 
+    def test_km_post_name_is_placed_only_by_neighbors(self):
+        # «2224 км» на БАМе, а в OSM так же (в alt_name) зовут платформу в Дагестане.
+        names = {"a": "Ларба", "k": "2224 км", "c": "Заячий"}
+        adjacency = {"a": {"k"}, "k": {"a", "c"}, "c": {"k"}}
+        far = dict(osm(3, "Водокачка", 43.2, 46.8), alt_name="2224 км")
+        result = match_stations(names, adjacency, [osm(1, "Ларба", 55.50, 123.1), far, osm(2, "Заячий", 55.52, 122.9)])
+        self.assertEqual(result["k"].method, "interpolated")
+        self.assertLess(abs(result["k"].lon - 123.0), 0.2)
+
+    def test_of_two_ends_the_one_far_from_its_line_is_dropped(self):
+        # n1…b — линия на месте, c и d — однофамильцы за тысячи километров: снять их, а не b.
+        places = [("n1", 55.0), ("n2", 55.05), ("n3", 55.1), ("b", 55.15), ("c", 43.0), ("d", 43.05), ("e", 55.3)]
+        matches = {c: Match(c, lat, 123.0 if lat > 50 else 46.8, "unique") for c, lat in places}
+        trains = [[(c, 10 * i) for i, (c, _) in enumerate(places)]]
+        self.assertEqual(misplaced(matches, trains, 160), ["c", "d"])
+
+
+    def test_run_of_unknown_stops_is_spread_between_known_ends(self):
+        names = {"a": "Ларба", "k1": "2224 км", "k2": "2236 км", "c": "Хорогочи"}
+        adjacency = {"a": {"k1"}, "k1": {"a", "k2"}, "k2": {"k1", "c"}, "c": {"k2"}}
+        result = match_stations(names, adjacency, [osm(1, "Ларба", 55.5, 123.1), osm(2, "Хорогочи", 55.4, 123.4)])
+        self.assertAlmostEqual(result["k1"].lon, 123.2)
+        self.assertAlmostEqual(result["k2"].lon, 123.3)
+
+
 if __name__ == "__main__":
     unittest.main()

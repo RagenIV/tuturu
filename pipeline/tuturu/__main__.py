@@ -331,6 +331,15 @@ def cmd_osm(args: argparse.Namespace) -> None:
     print(f"Станций и платформ из OSM: {len(stations)} → {args.out}")
 
 
+def cmd_osm_rails(args: argparse.Namespace) -> None:
+    """Железные дороги из выгрузок OSM — серые линии на карте сайта."""
+    from . import osm
+
+    lines = osm.extract_railways(args.pbf)
+    size = osm.save_railways(lines, args.out)
+    print(f"Линий: {len(lines)}, точек: {sum(map(len, lines))}, {size // 1024} КБ → {args.out}")
+
+
 MAX_SPEED = 160.0  # км/ч: быстрее пригородные поезда и Ласточки не ходят
 
 
@@ -339,7 +348,7 @@ def cmd_geocode(args: argparse.Namespace) -> None:
     import json
     from collections import Counter
 
-    from .geo import distance_km, match_stations, misplaced
+    from .geo import distance_km, interpolate, match_stations, misplaced
 
     con = storage.connect(args.db)
     names = dict(con.execute("SELECT code, name FROM stations"))
@@ -368,6 +377,7 @@ def cmd_geocode(args: argparse.Namespace) -> None:
     for code in misplaced(matches, list(trains.values()), MAX_SPEED):
         m = matches.pop(code)
         print(f"Снята: {names[code]} — по времени поездов не может быть в {m.lat}, {m.lon} ({m.osm_name}, {m.method})")
+    interpolate(matches, names, adjacency)  # снятые — на линию между соседями
     con.execute("UPDATE stations SET lat = NULL, lon = NULL, geo_method = NULL, osm_id = NULL, osm_name = NULL")
     con.executemany(
         "UPDATE stations SET lat = ?, lon = ?, geo_method = ?, osm_id = ?, osm_name = ? WHERE code = ?",
@@ -461,6 +471,11 @@ def main(argv: list[str] | None = None) -> None:
     osm_cmd.add_argument("--add", action="store_true",
                          help="добавить к уже извлечённым станциям, а не заменить их")
     osm_cmd.set_defaults(func=cmd_osm)
+
+    rails = commands.add_parser("osm-rails", help="железные дороги из выгрузок OSM для карты сайта")
+    rails.add_argument("pbf", type=Path, nargs="+")
+    rails.add_argument("--out", type=Path, default=DATA_DIR.parent / "web" / "public" / "data" / "rails.json")
+    rails.set_defaults(func=cmd_osm_rails)
 
     geocode = commands.add_parser("geocode", help="координаты станций по OSM")
     geocode.add_argument("--osm", type=Path, default=DATA_DIR / "osm_stations.json")

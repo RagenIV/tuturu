@@ -9,16 +9,40 @@ maplibregl.setWorkerUrl(workerUrl);
 import type { Network } from "./engine/network";
 import type { Journey } from "./engine/raptor";
 import { Tracks } from "./engine/tracks";
+import { colorize, paint, rasterize, type Territories } from "./territories";
 
 const STYLE = "https://tiles.openfreemap.org/styles/positron";
 const PALETTE = ["#2563eb", "#c2410c", "#7c3aed", "#0d9488", "#db2777", "#ca8a04", "#4d7c0f", "#0891b2", "#9f1239", "#57534e"];
 export const ROUTE_COLOR = "#e11d48";
+const UNKNOWN_CARRIER = "Перевозчик не указан";
+const TERRITORY_WIDTH = 4096; // пикселей растра зон на всю сеть: около 2–4 км на пиксель
+const TERRITORY_RADIUS_KM = 45; // насколько зона перевозчика тянется от его линий
+
+const EMPTY_IMAGE = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
 type Feature = GeoJSON.Feature<GeoJSON.Geometry, Record<string, unknown>>;
 
 export interface StationClickHandlers {
   onFrom(stationId: number): void;
   onTo(stationId: number): void;
+}
+
+/** Железные дороги для карты: rails.json из `python -m tuturu osm-rails` (целые разности координат). */
+async function loadRails(): Promise<GeoJSON.FeatureCollection> {
+  const response = await fetch(`${import.meta.env.BASE_URL}data/rails.json`);
+  if (!response.ok) throw new Error(`rails.json: ${response.status}`);
+  const { scale, lines } = (await response.json()) as { scale: number; lines: number[][] };
+  const coordinates = lines.map((flat) => {
+    const line: [number, number][] = [];
+    let x = 0, y = 0;
+    for (let i = 0; i + 1 < flat.length; i += 2) {
+      x += flat[i]!;
+      y += flat[i + 1]!;
+      line.push([x * scale, y * scale]);
+    }
+    return line;
+  });
+  return { type: "FeatureCollection", features: [{ type: "Feature", properties: {}, geometry: { type: "MultiLineString", coordinates } }] };
 }
 
 export class MapView {
@@ -46,7 +70,7 @@ export class MapView {
 
   /** Основной перевозчик поезда (первый из списка через «/»). */
   static mainCarrier(carrier: string): string {
-    return carrier.split("/")[0]!.trim() || "Перевозчик не указан";
+    return carrier.split("/")[0]!.trim() || UNKNOWN_CARRIER;
   }
 
   private bounds(): maplibregl.LngLatBoundsLike {
@@ -55,19 +79,58 @@ export class MapView {
     return [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]];
   }
 
+  /** Цвета перевозчиков: соседние зоны на карте — разного цвета, как на политической карте. */
   private assignColors(): void {
     const counts = new Map<string, number>();
     for (const trip of this.net.trips) {
       const c = MapView.mainCarrier(trip.carrier);
       counts.set(c, (counts.get(c) ?? 0) + 1);
     }
-    [...counts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .forEach(([carrier], i) => this.carrierColors.set(carrier, PALETTE[i % PALETTE.length]!));
+    this.carriers = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([c]) => c);
+    const zones = this.territories();
+    const colors = colorize(this.carriers.length, zones?.borders ?? new Set(),
+      this.carriers.map((c) => counts.get(c)!), PALETTE.length);
+    this.carriers.forEach((c, i) => this.carrierColors.set(c, c === UNKNOWN_CARRIER ? "#888888" : PALETTE[colors[i]!]!));
+  }
+
+  private carriers: string[] = [];
+
+  /** Зоны видимых перевозчиков (без «перевозчик не указан»). */
+  private territories(): Territories | undefined {
+    const index = new Map(this.carriers.map((c, i) => [c, i]));
+    const segments = this.segments()
+      .filter((s) => s.carrier !== UNKNOWN_CARRIER)
+      .map((s) => ({ a: this.lngLat(s.a), b: this.lngLat(s.b), owner: index.get(s.carrier)! }));
+    return rasterize(segments, TERRITORY_WIDTH, TERRITORY_RADIUS_KM);
+  }
+
+  /** Картинка зон и подписи перевозчиков для карты. */
+  private territoryLayer(): { url: string; corners: Territories["corners"]; labels: Feature[] } | undefined {
+    const zones = this.territories();
+    if (!zones) return undefined;
+    const canvas = document.createElement("canvas");
+    canvas.width = zones.width;
+    canvas.height = zones.height;
+    canvas.getContext("2d")!.putImageData(paint(zones, this.carriers.map((c) => this.carrierColors.get(c)!)), 0, 0);
+    const labels: Feature[] = [...zones.labels].map(([o, at]) => ({
+      type: "Feature",
+      properties: { name: this.carriers[o], color: this.carrierColors.get(this.carriers[o]!) },
+      geometry: { type: "Point", coordinates: at },
+    }));
+    return { url: canvas.toDataURL(), corners: zones.corners, labels };
   }
 
   /** Отрезки между соседними станциями (поезда без остановок ведём по линии, см. tracks.ts); цвет — по перевозчику, который ходит там чаще всего. */
   private segmentFeatures(): Feature[] {
+    return this.segments().map(({ a, b, carrier }) => ({
+      type: "Feature",
+      properties: { color: this.carrierColors.get(carrier) ?? "#888", carrier },
+      geometry: { type: "LineString", coordinates: [this.lngLat(a), this.lngLat(b)] },
+    }));
+  }
+
+  /** Отрезки видимых перевозчиков: у каждого — перевозчик, у которого там больше всего поездов. */
+  private segments(): { a: number; b: number; carrier: string }[] {
     const segments = new Map<string, { a: number; b: number; carriers: Map<string, number> }>();
     for (const pattern of this.net.patterns) {
       const carrier = MapView.mainCarrier(this.net.trips[pattern.trips[0]!]!.carrier);
@@ -84,14 +147,8 @@ export class MapView {
         }
       }
     }
-    return [...segments.values()].map(({ a, b, carriers }) => {
-      const top = [...carriers.entries()].sort((x, y) => y[1] - x[1])[0]![0];
-      return {
-        type: "Feature",
-        properties: { color: this.carrierColors.get(top) ?? "#888", carrier: top },
-        geometry: { type: "LineString", coordinates: [this.lngLat(a), this.lngLat(b)] },
-      };
-    });
+    return [...segments.values()].map(({ a, b, carriers }) =>
+      ({ a, b, carrier: [...carriers.entries()].sort((x, y) => y[1] - x[1])[0]![0] }));
   }
 
   private stationFeatures(): Feature[] {
@@ -140,6 +197,25 @@ export class MapView {
     map.addSource("route", { type: "geojson", data: { type: "FeatureCollection", features: this.route.lines } });
     map.addSource("route-points", { type: "geojson", data: { type: "FeatureCollection", features: this.route.points } });
 
+    const zones = this.territoryLayer();
+    if (zones) {
+      map.addSource("territories", { type: "image", url: zones.url, coordinates: zones.corners });
+      map.addLayer({ id: "territories", type: "raster", source: "territories", paint: { "raster-fade-duration": 0 } });
+    }
+    map.addSource("territory-labels", { type: "geojson", data: { type: "FeatureCollection", features: zones?.labels ?? [] } });
+    // Все железные дороги (из OSM) — серым: так видно и пути, по которым электрички не ходят.
+    // В подложке пути есть только при сильном приближении, поэтому линии свои, загружаются отдельно.
+    map.addSource("rails", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+    void loadRails().then((rails) => (map.getSource("rails") as GeoJSONSource).setData(rails)).catch(() => undefined);
+    map.addLayer({
+      id: "rails", type: "line", source: "rails",
+      layout: { "line-join": "round" },
+      paint: {
+        "line-color": "#9a948d",
+        "line-width": ["interpolate", ["linear"], ["zoom"], 4, 0.5, 8, 1, 12, 1.6],
+        "line-opacity": 0.8,
+      },
+    });
     map.addLayer({
       id: "segments", type: "line", source: "segments",
       layout: { "line-cap": "round", "line-join": "round" },
@@ -165,6 +241,14 @@ export class MapView {
         "text-offset": [0.6, 0], "text-anchor": "left", "text-optional": true,
       },
       paint: { "text-color": "#3f3a35", "text-halo-color": "#fff", "text-halo-width": 1.2 },
+    });
+    map.addLayer({
+      id: "territory-labels", type: "symbol", source: "territory-labels", maxzoom: 8,
+      layout: {
+        "text-field": ["get", "name"], "text-font": ["Noto Sans Bold"],
+        "text-size": ["interpolate", ["linear"], ["zoom"], 3, 10, 7, 14], "text-max-width": 8,
+      },
+      paint: { "text-color": ["get", "color"], "text-halo-color": "#fff", "text-halo-width": 1.6, "text-opacity": 0.9 },
     });
     map.addLayer({
       id: "route-casing", type: "line", source: "route", filter: ["==", ["get", "kind"], "train"],
@@ -236,6 +320,12 @@ export class MapView {
     else this.hidden.add(carrier);
     (this.map.getSource("segments") as GeoJSONSource | undefined)?.setData({
       type: "FeatureCollection", features: this.segmentFeatures(),
+    });
+    const zones = this.territoryLayer();
+    (this.map.getSource("territories") as maplibregl.ImageSource | undefined)
+      ?.updateImage(zones ? { url: zones.url, coordinates: zones.corners } : { url: EMPTY_IMAGE });
+    (this.map.getSource("territory-labels") as GeoJSONSource | undefined)?.setData({
+      type: "FeatureCollection", features: zones?.labels ?? [],
     });
   }
 

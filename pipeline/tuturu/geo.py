@@ -263,11 +263,16 @@ def match_stations(
         if not moved:
             break
 
-    # Без кандидатов — середина между найденными соседями.
+    interpolate(result, tutu_names, adjacency, max_neighbor_km)
+    return result
+
+
+def interpolate(result: dict[str, Match], codes, adjacency: dict[str, set[str]], max_neighbor_km: float = 25.0) -> None:
+    """Станции без координат — в середину между найденными соседями по линии (если те рядом друг с другом)."""
     changed = True
     while changed:
         changed = False
-        for code in tutu_names:
+        for code in codes:
             if code in result:
                 continue
             near = [result[n] for n in adjacency.get(code, ()) if n in result]
@@ -279,7 +284,28 @@ def match_stations(
                 lon = sum(m.lon for m in near) / len(near)
                 result[code] = Match(code, lat, lon, "interpolated")
                 changed = True
-    return result
+    # Несколько безымянных подряд («2224 км», «2236 км»): равномерно по линии между известными концами.
+    for code in codes:
+        if code in result or len(adjacency.get(code, ())) != 2:
+            continue
+        chain, ends = [code], []
+        for start in adjacency[code]:
+            prev, cur, part = code, start, []
+            while cur not in result and len(adjacency.get(cur, ())) == 2 and cur not in chain and len(part) < 10:
+                part.append(cur)
+                prev, cur = cur, next(n for n in adjacency[cur] if n != prev)
+            if cur not in result:
+                break
+            ends.append(result[cur])
+            chain = (part[::-1] + chain) if not ends[1:] else chain + part
+        if len(ends) != 2:
+            continue
+        a, b = ends
+        if distance_km(a.lat, a.lon, b.lat, b.lon) > (len(chain) + 1) * max_neighbor_km:
+            continue
+        for k, c in enumerate(chain, 1):
+            t = k / (len(chain) + 1)
+            result[c] = Match(c, a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t, "interpolated")
 
 
 def misplaced(matches: dict[str, Match], trains: list[list[tuple[str, float]]], max_speed: float) -> list[str]:
@@ -292,6 +318,18 @@ def misplaced(matches: dict[str, Match], trains: list[list[tuple[str, float]]], 
         for (a, ta), (b, tb) in zip(known, known[1:]):
             if a != b:
                 pairs[(a, b)] = min(pairs.get((a, b), math.inf), tb - ta)
+    graph: dict[str, set[str]] = defaultdict(set)
+    for a, b in pairs:
+        graph[a].add(b)
+        graph[b].add(a)
+
+    def remoteness(code: str) -> float:
+        """Насколько станция далеко от остальной линии: медиана расстояний до станций в 4 шагах. Из двух
+        концов невозможного перегона снимаем того, кто дальше от своих: однофамилец за тысячи километров."""
+        km = sorted(distance_km(matches[code].lat, matches[code].lon, matches[n].lat, matches[n].lon)
+                    for n in _within_hops(graph, code, 4) if n not in dropped)
+        return km[(len(km) - 1) // 2] if km else 0.0
+
     dropped: list[str] = []
     while True:
         bad: dict[str, int] = defaultdict(int)
@@ -304,8 +342,9 @@ def misplaced(matches: dict[str, Match], trains: list[list[tuple[str, float]]], 
             for code in (a, b):
                 total[code] += 1
                 bad[code] += wrong
-        worst = max(bad, key=lambda c: (bad[c] / total[c], bad[c]), default=None)
-        if worst is None or not bad[worst]:
+        # Из станций с невозможными перегонами — самую далёкую от своей линии.
+        worst = max((c for c in bad if bad[c]), key=lambda c: (remoteness(c), bad[c] / total[c]), default=None)
+        if worst is None:
             return dropped
         dropped.append(worst)
 
