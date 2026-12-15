@@ -1,6 +1,6 @@
 import "./style.css";
 import { clock, duration, parseClock } from "./engine/format";
-import { Network, addDays, type Category, type RawNetwork } from "./engine/network";
+import { DAYS_AHEAD, Network, addDays, type Category, type RawNetwork } from "./engine/network";
 import { planDates, planDay, type DayFilter, type Planned } from "./engine/planner";
 import { DEFAULT_TRANSFER_MINUTES, pickBest, searchWindow, type Journey, type SearchOptions } from "./engine/raptor";
 import { MapView, ROUTE_COLOR } from "./map";
@@ -22,6 +22,9 @@ const form = document.querySelector<HTMLFormElement>("#search")!;
 const results = document.querySelector<HTMLElement>("#results")!;
 const field = <T extends HTMLInputElement | HTMLSelectElement>(name: string) => form.elements.namedItem(name) as T;
 
+/** На сколько дней вперёд ищем, если в обычный горизонт (DAYS_AHEAD) доехать нельзя. */
+const LONG_DAYS_AHEAD = 7;
+
 async function main(): Promise<void> {
   results.innerHTML = `<p class="summary-line">Загружаю расписание…</p>`;
   const response = await fetch(`${import.meta.env.BASE_URL}data/network.json`);
@@ -40,13 +43,16 @@ async function main(): Promise<void> {
   // Снятые виды поездов в неё не попадают; сменился набор — сети строим заново. Карта остаётся полной.
   const byDate = new Map<string, Network>();
   let builtFor = "";
-  const networkFor = (date: string, kinds: Category[]): Network => {
+  // Если за два дня вперёд доехать нельзя, ищем ещё раз в сети на неделю: дальние поездки на электричках
+  // (Челябинск — Петербург) идут по нескольку суток. Такая сеть больше и поиск в ней медленнее, поэтому не всегда.
+  const networkFor = (date: string, kinds: Category[], daysAhead = DAYS_AHEAD): Network => {
     if (kinds.join() !== builtFor) {
       byDate.clear();
       builtFor = kinds.join();
     }
-    let n = byDate.get(date);
-    if (!n) byDate.set(date, (n = new Network(raw, date, new Set(kinds))));
+    const key = `${date}+${daysAhead}`;
+    let n = byDate.get(key);
+    if (!n) byDate.set(key, (n = new Network(raw, date, new Set(kinds), daysAhead)));
     return n;
   };
   results.innerHTML = "";
@@ -160,13 +166,20 @@ async function main(): Promise<void> {
     if (!date || (!weekly && (date < firstDate || date > lastDate))) {
       return showMessage(`Расписание есть на ${period}. Выберите дату из этих дней.`);
     }
-    const dayNet = networkFor(date, kinds);
     const profile = readProfile();
     const started = performance.now();
-    const journeys = searchWindow(dayNet, from.stations, to.stations, parseClock(field<HTMLInputElement>("time").value),
-      Number(field<HTMLSelectElement>("window").value) * 60, searchOptions(dayNet, profile));
+    const search = (n: Network) => searchWindow(n, from.stations, to.stations, parseClock(field<HTMLInputElement>("time").value),
+      Number(field<HTMLSelectElement>("window").value) * 60, searchOptions(n, profile));
+    let dayNet = networkFor(date, kinds);
+    let journeys = search(dayNet);
+    let longNote = "";
+    if (!journeys.length) {
+      dayNet = networkFor(date, kinds, LONG_DAYS_AHEAD);
+      journeys = search(dayNet);
+      longNote = journeys.length ? " · поездка дольше двух суток" : "";
+    }
     const head = `${from.label} → ${to.label}, ${dayText(date)}: ` +
-      `вариантов ${journeys.length} · ${(performance.now() - started).toFixed(0)} мс`;
+      `вариантов ${journeys.length} · ${(performance.now() - started).toFixed(0)} мс${longNote}`;
     renderResults(mapView, journeys.map((journey) => ({ date, net: dayNet, journey })), {
       head, profile, rate: readRate(), showDates: false,
       empty: "В этом окне на электричках не доехать. Попробуйте окно побольше, другое время или больше пересадок." +
@@ -189,13 +202,18 @@ async function main(): Promise<void> {
     const status = results.querySelector<HTMLElement>(".summary-line")!;
     const bar = results.querySelector<HTMLElement>(".progress > div")!;
     const found: Planned[] = [];
-    for (const [i, date] of dates.entries()) {
-      status.textContent = `Перебираю дни: ${dayText(date)} (${i + 1} из ${dates.length})…`;
-      await new Promise((resolve) => setTimeout(resolve, 0)); // дать странице отрисоваться
-      if (seq !== searchSeq) return;
-      const dayNet = networkFor(date, kinds);
-      found.push(...planDay(dayNet, { from: from.stations, to: to.stations, departFrom, departTo }, searchOptions(dayNet, profile)));
-      bar.style.width = `${((i + 1) / dates.length) * 100}%`;
+    for (const daysAhead of [DAYS_AHEAD, LONG_DAYS_AHEAD]) {
+      const long = daysAhead !== DAYS_AHEAD;
+      for (const [i, date] of dates.entries()) {
+        status.textContent = `${long ? "Поездка дольше двух суток — ищу на неделю вперёд" : "Перебираю дни"}: ` +
+          `${dayText(date)} (${i + 1} из ${dates.length})…`;
+        await new Promise((resolve) => setTimeout(resolve, 0)); // дать странице отрисоваться
+        if (seq !== searchSeq) return;
+        const dayNet = networkFor(date, kinds, daysAhead);
+        found.push(...planDay(dayNet, { from: from.stations, to: to.stations, departFrom, departTo }, searchOptions(dayNet, profile)));
+        bar.style.width = `${((i + 1) / dates.length) * 100}%`;
+      }
+      if (found.length) break;
     }
     const span = dates.length === 1 ? dayText(dates[0]!) : `${dayText(dates[0]!)} — ${dayText(dates[dates.length - 1]!)}`;
     const head = `${from.label} → ${to.label}, ${span}` +

@@ -41,6 +41,17 @@ describe.skipIf(!available)("реальная сеть: случайные за�
     }
   }, 60_000);
 
+  it("поездку на несколько суток находит сеть на неделю вперёд", () => {
+    // Челябинск — Петербург на электричках — около 3,5 суток: в обычные два дня вперёд не помещается.
+    const search = (n: Network) => searchWindow(n, n.cityByName("Челябинск")?.stations ?? [n.stationByName("Челябинск")!.id],
+      n.cityByName("санкт-петербург")!.stations, 6 * 60, 6 * 60);
+    expect(search(net)).toHaveLength(0);
+    const week = new Network(net.raw, net.date, undefined, 7);
+    const found = search(week);
+    expect(found.length).toBeGreaterThan(0);
+    expect(Math.min(...found.map((j) => j.arrival - j.departure))).toBeGreaterThan(2 * 1440);
+  }, 60_000);
+
   it("каждый найденный маршрут физически выполним", () => {
     let seed = 42;
     const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);

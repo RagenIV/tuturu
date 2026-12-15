@@ -95,8 +95,9 @@ export interface Footpath {
   meters: number;
 }
 
-/** На сколько дней вокруг дня поиска разворачиваем рейсы: накануне (идут после полуночи) и два дня вперёд. */
-const DAY_OFFSETS = [-1, 0, 1, 2];
+/** Сколько дней после дня поиска разворачиваем рейсы обычно. Дальние поездки на электричках идут по нескольку
+ * суток (Челябинск — Петербург — около недели), для них сеть строится с daysAhead побольше. */
+export const DAYS_AHEAD = 2;
 
 export class Network {
   /** День поиска (YYYY-MM-DD): время в сети — минуты от его полуночи. */
@@ -118,7 +119,8 @@ export class Network {
   private readonly fareCache: (Fare | null | undefined)[][] = [];
 
   /** categories — какие виды поездов брать; остальных для поиска как будто нет. По умолчанию все. */
-  constructor(readonly raw: RawNetwork, date?: string, private readonly categories?: ReadonlySet<Category>) {
+  constructor(readonly raw: RawNetwork, date?: string, private readonly categories?: ReadonlySet<Category>,
+              readonly daysAhead = DAYS_AHEAD) {
     this.date = date ?? raw.meta.firstDate ?? raw.meta.serviceDate ?? "";
     this.stations = raw.stations.map(([code, name, lat, lon, approx], id) => ({
       id, code, name, lat, lon, approximate: approx === 1,
@@ -145,7 +147,7 @@ export class Network {
     this.raw.trips.forEach(([number, category, carrier, stops, priceClass, fareFrom, fareTo, days]) => {
       if (this.categories && !this.categories.has(category)) return;
       const stopsKey = stops.map(([s]) => s).join(",");
-      for (const day of DAY_OFFSETS) {
+      for (let day = -1; day <= this.daysAhead; day++) { // накануне — рейсы, идущие после полуночи
         if (days === undefined ? day !== 0 : !runsOn(days, bit(day))) continue;
         const shift = day * 1440;
         const arr = new Int32Array(stops.length);
